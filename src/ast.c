@@ -164,6 +164,17 @@ ASTNode *ast_create_continue_stmt(void) {
     return node;
 }
 
+ASTNode *ast_create_asm_stmt(const char *code) {
+    ASTNode *node = malloc(sizeof(ASTNode));
+    if (!node) return NULL;
+
+    memset(node, 0, sizeof(ASTNode));
+    node->type = AST_ASM_STATEMENT;
+    node->data.asm_stmt.code = code ? strdup(code) : strdup("");
+
+    return node;
+}
+
 ASTNode *ast_create_binary_expr(TokenType op, ASTNode *left, ASTNode *right) {
     ASTNode *node = malloc(sizeof(ASTNode));
     if (!node) return NULL;

@@ -211,7 +211,10 @@ typedef enum {
     // ARC-specific keywords
     TOKEN_BRIDGE,           // __bridge
     TOKEN_BRIDGE_RETAINED,  // __bridge_retained
-    TOKEN_BRIDGE_TRANSFER  // __bridge_transfer
+    TOKEN_BRIDGE_TRANSFER,  // __bridge_transfer
+
+    // Inline assembly: asm("...") / __asm__("...") / __asm("...")
+    TOKEN_ASM
 
 } TokenType;
 
@@ -297,6 +300,7 @@ typedef enum {
     AST_RETURN_STATEMENT,
     AST_BREAK_STATEMENT,
     AST_CONTINUE_STATEMENT,
+    AST_ASM_STATEMENT,
 
     // Objective-C Statements
     AST_OBJC_TRY_STATEMENT,
@@ -552,6 +556,14 @@ struct ASTNode {
             struct ASTNode *expression;
         } return_stmt;
 
+        // Inline assembly: raw instruction text, spliced verbatim into the
+        // generated .s output. Basic form only (no operand/clobber lists -
+        // GCC-style "asm("..." : outputs : inputs : clobbers)" extended
+        // syntax isn't supported).
+        struct {
+            char *code;
+        } asm_stmt;
+
         struct {
             struct ASTNode *condition;
             struct ASTNode *then_stmt;
@@ -805,12 +817,25 @@ typedef struct Parser {
 /**
  * @brief CodeGenerator structure
  */
+#define CODEGEN_MAX_LOCALS 64
+
 typedef struct CodeGenerator {
     FILE *output_file;
     int label_counter;
     int temp_counter;
     bool objc_mode;              // Enable Objective-C code generation
+    bool bare_metal;             // Freestanding ELF asm, no Mach-O directives
     SymbolTable *symbol_table;   // Now properly forward declared
+
+    // Local variable stack-frame offsets: flat, reset per function (not
+    // scope-aware - shadowing/re-declaration isn't handled, matching this
+    // codegen's existing single-flat-frame simplicity elsewhere). See
+    // codegen_function_declaration/codegen_variable_declaration/
+    // codegen_identifier/codegen_assignment in codegen.c.
+    char *local_names[CODEGEN_MAX_LOCALS];
+    int local_offsets[CODEGEN_MAX_LOCALS];
+    int local_count;
+    int local_frame_size;        // 16-byte-aligned total, 0 if no locals
 } CodeGenerator;
 
 // Utility function declarations

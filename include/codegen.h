@@ -9,6 +9,10 @@
 CodeGenerator *codegen_create(const char *output_filename);
 void codegen_destroy(CodeGenerator *codegen);
 
+// Select freestanding ELF asm output (no Mach-O directives, no leading
+// underscore on symbols) instead of the default host (macOS) asm.
+void codegen_set_bare_metal(CodeGenerator *codegen, bool bare_metal);
+
 // Main code generation functions
 bool codegen_generate(CodeGenerator *codegen, ASTNode *ast);
 void codegen_emit(CodeGenerator *codegen, const char *format, ...);
@@ -26,6 +30,7 @@ void codegen_return_statement(CodeGenerator *codegen, ASTNode *node);
 void codegen_if_statement(CodeGenerator *codegen, ASTNode *node);
 void codegen_while_statement(CodeGenerator *codegen, ASTNode *node);
 void codegen_for_statement(CodeGenerator *codegen, ASTNode *node);
+void codegen_asm_statement(CodeGenerator *codegen, ASTNode *node);
 void codegen_expression(CodeGenerator *codegen, ASTNode *node);
 void codegen_binary_expression(CodeGenerator *codegen, ASTNode *node);
 void codegen_unary_expression(CodeGenerator *codegen, ASTNode *node);

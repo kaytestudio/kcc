@@ -31,6 +31,9 @@ static const struct {
     {"struct", TOKEN_STRUCT},
     {"union", TOKEN_UNION},
     {"enum", TOKEN_ENUM},
+    {"asm", TOKEN_ASM},
+    {"__asm__", TOKEN_ASM},
+    {"__asm", TOKEN_ASM},
     {NULL, TOKEN_UNKNOWN}
 };
 
@@ -248,12 +251,41 @@ Token lexer_next_token(Lexer *lexer) {
         if (c == '"') {
             return read_string(lexer);
         }
-        
+
+        /* Two-character operators: this lexer otherwise has no multi-char
+         * lookahead at all, so each of these would lex as its single-char
+         * form followed by a stray second token (e.g. "==" as ASSIGN then
+         * ASSIGN, "&&" as AMPERSAND then AMPERSAND). */
+        if (lexer->pos + 1 < lexer->input_length) {
+            char next = lexer->input[lexer->pos + 1];
+            TokenType two_char_type = TOKEN_UNKNOWN;
+
+            if (c == '<' && next == '=') two_char_type = TOKEN_LESS_EQUAL;
+            else if (c == '>' && next == '=') two_char_type = TOKEN_GREATER_EQUAL;
+            else if (c == '=' && next == '=') two_char_type = TOKEN_EQUAL;
+            else if (c == '!' && next == '=') two_char_type = TOKEN_NOT_EQUAL;
+            else if (c == '&' && next == '&') two_char_type = TOKEN_AND;
+            else if (c == '|' && next == '|') two_char_type = TOKEN_OR;
+            else if (c == '+' && next == '=') two_char_type = TOKEN_PLUS_ASSIGN;
+            else if (c == '-' && next == '=') two_char_type = TOKEN_MINUS_ASSIGN;
+
+            if (two_char_type != TOKEN_UNKNOWN) {
+                advance(lexer); // consume first char
+                advance(lexer); // consume second char
+                token.type = two_char_type;
+                token.value = malloc(3);
+                token.value[0] = c;
+                token.value[1] = next;
+                token.value[2] = '\0';
+                return token;
+            }
+        }
+
         advance(lexer);
         token.value = malloc(2);
         token.value[0] = c;
         token.value[1] = '\0';
-        
+
         switch (c) {
             case '+': token.type = TOKEN_PLUS; break;
             case '-': token.type = TOKEN_MINUS; break;

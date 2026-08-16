@@ -910,15 +910,11 @@ ASTNode *parser_parse_function_definition(Parser *parser, DataType return_type, 
         return NULL;
     }
 
-    // Create a function declaration node with body
-    ASTNode *func = parser_create_function_declaration(return_type, name);
-    if (func) {
-        // If your AST supports function definitions, set the body here
-        // This depends on your AST structure
-        // func->data.function.body = body; // Adjust according to your AST
-    }
-
-    return func;
+    // Create a function declaration node with the real, parsed body - a
+    // function definition without its body attached means codegen has
+    // nothing to walk, and silently emits an empty stub for every
+    // function regardless of what it actually contains.
+    return ast_create_function_decl(return_type, name, NULL, body);
 }
 
 // Helper function to create function declaration
@@ -960,6 +956,8 @@ ASTNode *parser_parse_statement(Parser *parser) {
             return parser_parse_while_statement(parser);
         case TOKEN_FOR:
             return parser_parse_for_statement(parser);
+        case TOKEN_ASM:
+            return parser_parse_asm_statement(parser);
         case TOKEN_BREAK:
             parser_advance(parser);
             parser_expect(parser, TOKEN_SEMICOLON);
@@ -1553,6 +1551,23 @@ ASTNode *parser_parse_assignment_expression(Parser *parser) {
             error_syntax(parser->current_token.line, parser->current_token.column,
                         "Invalid left-hand side in assignment");
         }
+    } else if (parser_match(parser, TOKEN_PLUS_ASSIGN) || parser_match(parser, TOKEN_MINUS_ASSIGN)) {
+        /* Desugar "x += y" / "x -= y" into "x = x + y" / "x = x - y" -
+         * codegen_assignment()/codegen_binary_expression() already handle
+         * plain assignment and +/- correctly, so this needs no codegen
+         * changes of its own. */
+        TokenType compound_op = parser->current_token.type;
+        parser_advance(parser);
+        ASTNode *right = parser_parse_assignment_expression(parser);
+
+        if (left && left->type == AST_IDENTIFIER) {
+            TokenType binop = (compound_op == TOKEN_PLUS_ASSIGN) ? TOKEN_PLUS : TOKEN_MINUS;
+            ASTNode *combined = ast_create_binary_expr(binop, left, right);
+            return ast_create_assignment(left->data.identifier.name, combined);
+        } else {
+            error_syntax(parser->current_token.line, parser->current_token.column,
+                        "Invalid left-hand side in assignment");
+        }
     }
 
     return left;
@@ -1623,6 +1638,70 @@ ASTNode *parser_parse_for_statement(Parser *parser) {
     return ast_create_for_stmt(init, condition, update, body);
 }
 
+/* The lexer's read_string() doesn't process escape sequences, so an asm
+ * string like "mov x0, #1\n\tmov x1, #2" arrives with literal backslash-n
+ * (two chars) rather than a real newline - which a real assembler would
+ * reject. Unescape just the sequences useful for multi-instruction asm
+ * text: \n, \t, \\, \". */
+static char *asm_unescape(const char *raw) {
+    if (!raw) return strdup("");
+    size_t len = strlen(raw);
+    char *out = malloc(len + 1);
+    if (!out) return strdup("");
+
+    size_t j = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (raw[i] == '\\' && i + 1 < len) {
+            char next = raw[i + 1];
+            if (next == 'n') { out[j++] = '\n'; i++; continue; }
+            if (next == 't') { out[j++] = '\t'; i++; continue; }
+            if (next == '\\') { out[j++] = '\\'; i++; continue; }
+            if (next == '"') { out[j++] = '"'; i++; continue; }
+        }
+        out[j++] = raw[i];
+    }
+    out[j] = '\0';
+    return out;
+}
+
+ASTNode *parser_parse_asm_statement(Parser *parser) {
+    parser_advance(parser); // consume 'asm' / '__asm__' / '__asm'
+
+    /* Accept the optional GCC "asm volatile(...)" qualifier. "volatile"
+     * isn't wired up as a lexer keyword in this compiler (it lexes as a
+     * plain identifier), so just skip it if present. */
+    if (parser_match(parser, TOKEN_IDENTIFIER) &&
+        parser->current_token.value &&
+        strcmp(parser->current_token.value, "volatile") == 0) {
+        parser_advance(parser);
+    }
+
+    parser_expect(parser, TOKEN_LPAREN);
+
+    char *code = strdup("");
+    if (parser_match(parser, TOKEN_STRING)) {
+        free(code);
+        code = asm_unescape(parser->current_token.value);
+        parser_advance(parser);
+    } else {
+        error_syntax(parser->current_token.line, parser->current_token.column,
+                    "Expected string literal in asm statement");
+    }
+
+    /* Basic inline asm only: no operand/clobber lists (GCC extended asm's
+     * "asm("..." : outputs : inputs : clobbers)") - just skip anything up
+     * to the closing paren so extended-syntax asm at least parses instead
+     * of derailing the rest of the file. */
+    while (!parser_match(parser, TOKEN_RPAREN) && !parser_match(parser, TOKEN_EOF)) {
+        parser_advance(parser);
+    }
+    parser_expect(parser, TOKEN_RPAREN);
+    parser_expect(parser, TOKEN_SEMICOLON);
+
+    ASTNode *node = ast_create_asm_stmt(code);
+    free(code);
+    return node;
+}
 
 ASTNode *parser_parse_call_expression(Parser *parser, ASTNode *primary) {
     if (!primary || primary->type != AST_IDENTIFIER) {

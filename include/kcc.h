@@ -69,6 +69,10 @@ typedef struct {
     char *target_arch;    // Target architecture (x86_64, arm64)
     char *target_platform; // Target platform (linux, macos)
     bool use_multiarch;   // Use multi-architecture codegen
+    bool bare_metal;      // Emit freestanding ELF asm (no Mach-O directives,
+                           // no leading-underscore symbols) for cross-linking
+                           // into a bare-metal target instead of running on
+                           // the host
 
 } CompilerOptions;
 

@@ -47,6 +47,9 @@ void print_usage(const char *program_name) {
     printf("  -S            Keep assembly output\n");
     printf("  -E            Run preprocessor only\n");
     printf("  --no-preprocess Skip preprocessing step\n");
+    printf("  --bare-metal  Emit freestanding ELF asm (no Mach-O directives,\n");
+    printf("                no leading-underscore symbols) for cross-linking\n");
+    printf("                into a bare-metal target instead of running here\n");
     printf("  -h, --help    Show this help message\n");
     printf("  --version     Show version information\n");
     printf("\nExamples:\n");
@@ -54,6 +57,7 @@ void print_usage(const char *program_name) {
     printf("  %s -o hello hello.c\n", program_name);
     printf("  %s -v -O hello.c\n", program_name);
     printf("  %s -E macros.c > preprocessed.c\n", program_name);
+    printf("  %s --bare-metal -S hello.c\n", program_name);
 }
 
 void print_version(void) {
@@ -195,6 +199,7 @@ int compile_file(const char *input_file, const char *output_file, CompilerOption
         preprocessor_destroy(preprocessor);
         return 1;
     }
+    codegen_set_bare_metal(codegen, opts && opts->bare_metal);
 
     if (!codegen_generate(codegen, ast)) {
         fprintf(stderr, "Error: Code generation failed\n");
@@ -351,6 +356,7 @@ int main(int argc, char *argv[]) {
     opts.keep_asm = false;
     opts.no_preprocess = false;
     opts.preprocess_only = false;
+    opts.bare_metal = false;
 
     // Parse command line arguments
     for (int i = 1; i < argc; i++) {
@@ -372,6 +378,8 @@ int main(int argc, char *argv[]) {
             opts.preprocess_only = true;
         } else if (strcmp(argv[i], "--no-preprocess") == 0) {
             opts.no_preprocess = true;
+        } else if (strcmp(argv[i], "--bare-metal") == 0) {
+            opts.bare_metal = true;
         } else if (strcmp(argv[i], "-o") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: -o requires an output filename\n");
