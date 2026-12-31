@@ -35,6 +35,11 @@ typedef struct {
     char *name;
     CType type;
     int offset;     // distance below the frame pointer (locals only)
+
+    // Globals only; they can be declared more than once
+    ASTNode *definition;    // the declaration that defines it, or NULL if another file does
+    bool is_static, is_weak, is_used;
+    int align;
 } Variable;
 
 typedef struct HostState {
@@ -605,6 +610,26 @@ static CType field_type(RecordField *field) {
 
 static CType gen_compound_literal(CodeGenerator *cg, ASTNode *node);
 
+/** Puts the address of a global into x0 / rax, wherever it is defined. */
+static void emit_global_address(CodeGenerator *cg, Variable *var) {
+    const char *prefix = sym_prefix(cg), *name = var->name;
+    var->is_used = true;
+    // One from another file can be in a shared library, or missing if it is weak.
+    // Then only the linker's table of addresses reaches it.
+    bool bare = cg->target.platform == KCC_PLATFORM_NONE;
+    if (var->definition || (bare && !var->is_weak)) {
+        emit_symbol_address(cg, prefix, name);
+    } else if (!IS_ARM(cg)) {
+        codegen_emit(cg, "    movq %s%s@GOTPCREL(%%rip), %%rax", prefix, name);
+    } else if (IS_MACOS(cg)) {
+        codegen_emit(cg, "    adrp x0, %s%s@GOTPAGE", prefix, name);
+        codegen_emit(cg, "    ldr x0, [x0, %s%s@GOTPAGEOFF]", prefix, name);
+    } else {
+        codegen_emit(cg, "    adrp x0, :got:%s%s", prefix, name);
+        codegen_emit(cg, "    ldr x0, [x0, :got_lo12:%s%s]", prefix, name);
+    }
+}
+
 /** Puts the address of an lvalue into x0 / rax and returns the lvalue's type. */
 static CType gen_address(CodeGenerator *cg, ASTNode *node) {
     HostState *hs = cg->host;
@@ -621,7 +646,7 @@ static CType gen_address(CodeGenerator *cg, ASTNode *node) {
             }
             var = find_variable(hs->globals, hs->global_count, name);
             if (var) {
-                emit_symbol_address(cg, sym_prefix(cg), name);
+                emit_global_address(cg, var);
                 return var->type;
             }
             if (find_function(hs, name)) {
@@ -1074,6 +1099,7 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
     if (func) {
         int params = func->data.function_decl.parameter_count;
         variadic = func->is_variadic;
+        func->is_used = true;
         result = node_type(func, func->data.function_decl.return_type);
         if (!is_supported(result) || (is_record(result) && !result.record->complete)) {
             fail(node, "The return type of '%s' is not supported", name);
@@ -1386,9 +1412,8 @@ static bool const_value(CodeGenerator *cg, bool char_unsigned, ASTNode *node, lo
 }
 
 
-bool codegen_const_value(ASTNode *node, bool char_unsigned, long *value) {
-    DataType type;
-    return const_value(NULL, char_unsigned, node, value, &type);
+bool codegen_const_value(ASTNode *node, bool char_unsigned, long *value, DataType *type) {
+    return const_value(NULL, char_unsigned, node, value, type);
 }
 
 // ---------------------------------------------------------------------------
@@ -1795,7 +1820,8 @@ static bool declared_type(CodeGenerator *cg, ASTNode *node, CType *type) {
         fail(node, "Variable '%s' cannot be void", name);
         return false;
     }
-    if (is_record(*type) && !type->record->complete) {
+    bool elsewhere = node->is_extern && !init;      // so its size can be unknown
+    if (is_record(*type) && !type->record->complete && !elsewhere) {
         fail(node, "The struct or union type of '%s' is declared but its members are not", name);
         return false;
     }
@@ -1817,6 +1843,13 @@ static bool declared_type(CodeGenerator *cg, ASTNode *node, CType *type) {
         InitList list = {0};
         type->array = init ? list_initializer(cg, &list, *type, init) : 0;
         free(list.items);
+    }
+    // "int x[];" can also repeat a global whose size is known already
+    HostState *hs = cg->host;
+    Variable *known = hs->in_function ? NULL : find_variable(hs->globals, hs->global_count, name);
+    if (type->array <= 0 && !init && (elsewhere || (known && known->type.array > 0))) {
+        type->array = -1;
+        return true;
     }
     if (type->array <= 0) {
         fail(node, "Array '%s' has no size", name);
@@ -1877,6 +1910,65 @@ static bool enter_loop(CodeGenerator *cg, ASTNode *node, int break_label, int co
     return true;
 }
 
+/** Records a function, which can be declared any number of times. */
+static void declare_function(CodeGenerator *cg, ASTNode *node) {
+    HostState *hs = cg->host;
+    const char *name = node->data.function_decl.name;
+    ASTNode *previous = find_function(hs, name);
+    if (previous && previous->data.function_decl.body && node->data.function_decl.body) {
+        fail(node, "Function '%s' is defined twice", name);
+    } else if (previous && node->is_static && !previous->is_static) {
+        fail(node, "'%s' is static here but not where it was declared before", name);
+    } else if (find_variable(hs->globals, hs->global_count, name)) {
+        fail(node, "'%s' is declared as both a variable and a function", name);
+    }
+    if (previous && previous->is_static) node->is_static = true;
+    if (previous && previous->is_weak) node->is_weak = true;
+    if (previous && node->is_weak) previous->is_weak = true;
+    if (previous && previous->is_used) node->is_used = true;
+    hs->functions = grow(hs->functions, hs->function_count, &hs->function_cap, sizeof(ASTNode *));
+    hs->functions[hs->function_count++] = node;
+}
+
+/** Records a global, or adds what another declaration of it says. */
+static void declare_global(CodeGenerator *cg, ASTNode *node) {
+    HostState *hs = cg->host;
+    const char *name = node->data.var_decl.name;
+    bool has_value = node->data.var_decl.initializer != NULL;
+    bool defines = !node->is_extern || has_value;
+    CType type;
+    if (!declared_type(cg, node, &type)) return;
+    if (find_function(hs, name)) {
+        fail(node, "'%s' is declared as both a variable and a function", name);
+        return;
+    }
+
+    Variable *var = find_variable(hs->globals, hs->global_count, name);
+    if (!var) {
+        hs->globals = grow(hs->globals, hs->global_count, &hs->global_cap, sizeof(Variable));
+        var = &hs->globals[hs->global_count++];
+        *var = (Variable){0};
+        var->name = strdup(name);
+        var->type = type;
+        var->is_static = node->is_static;
+    } else if (var->type.base != type.base || var->type.ptr != type.ptr || var->type.record != type.record ||
+               !var->type.array != !type.array ||
+               (var->type.array > 0 && type.array > 0 && var->type.array != type.array)) {
+        fail(node, "Global '%s' is declared twice, with different types", name);
+        return;
+    } else if (has_value && var->definition && var->definition->data.var_decl.initializer) {
+        fail(node, "Global '%s' is defined twice", name);
+        return;
+    } else if (node->is_static ? !var->is_static : var->is_static && !node->is_extern) {
+        fail(node, "Global '%s' is static in only one of its declarations", name);
+        return;
+    }
+    if (type.array > 0) var->type.array = type.array;
+    if (defines && (has_value || !var->definition)) var->definition = node;
+    if (node->align > var->align) var->align = node->align;
+    var->is_weak |= node->is_weak;
+}
+
 /** Returns the struct at the address in x0 / rax. */
 static void gen_return_record(CodeGenerator *cg, bool unaligned) {
     HostState *hs = cg->host;
@@ -1920,8 +2012,24 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
             break;
         }
 
+        case AST_FUNCTION_DECLARATION:
+            if (node->data.function_decl.body) fail(node, "A function cannot be defined inside another");
+            else declare_function(cg, node);
+            break;
+
         case AST_VARIABLE_DECLARATION:
         case AST_VAR_DECL:
+            if (node->is_extern) {
+                const char *name = node->data.var_decl.name;
+                if (node->data.var_decl.initializer) {
+                    fail(node, "'%s' is extern here, so it cannot have a value", name);
+                } else if (find_variable(cg->host->locals, cg->host->local_count, name)) {
+                    fail(node, "Declaring '%s' extern where a local has that name is not supported", name);
+                } else {
+                    declare_global(cg, node);
+                }
+                break;
+            }
             gen_local(cg, node);
             break;
 
@@ -2147,7 +2255,7 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
 
     int frame = (hs->max_stack_size + 15) & ~15;
     codegen_emit(cg, "");
-    if (!node->is_static) codegen_emit(cg, ".globl %s%s", sym_prefix(cg), name);
+    if (!node->is_static && (IS_MACOS(cg) || !node->is_weak)) codegen_emit(cg, ".globl %s%s", sym_prefix(cg), name);
     if (node->is_weak) codegen_emit(cg, "%s %s%s", IS_MACOS(cg) ? ".weak_definition" : ".weak", sym_prefix(cg), name);
     codegen_emit(cg, ".p2align %d", IS_ARM(cg) ? 2 : 4);
     if (!IS_MACOS(cg)) codegen_emit(cg, ".type %s, %%function", name);
@@ -2198,6 +2306,7 @@ static bool const_lvalue(CodeGenerator *cg, ASTNode *node, const char **symbol, 
     if (node->type == AST_IDENTIFIER) {
         Variable *var = find_variable(hs->globals, hs->global_count, node->data.identifier.name);
         if (!var) return false;
+        var->is_used = true;
         *symbol = var->name;
         *offset = 0;
         *type = var->type;
@@ -2280,17 +2389,18 @@ static void emit_global_value(CodeGenerator *cg, ASTNode *node, CType type, ASTN
     }
 }
 
-static void gen_global(CodeGenerator *cg, ASTNode *node, CType type) {
+static void gen_global(CodeGenerator *cg, ASTNode *node, Variable *var) {
+    CType type = var->type;
     ASTNode *init = node->data.var_decl.initializer;
     const char *name = node->data.var_decl.name;
-    int align = node->align > type_align(type) ? node->align : type_align(type);
+    int align = var->align > type_align(type) ? var->align : type_align(type);
     if (align < 8) align = 8;
     bool in_bss = !init && !IS_MACOS(cg);       // takes no space in the file
 
     codegen_emit(cg, "");
     if (in_bss) codegen_emit(cg, ".bss");
-    if (!node->is_static) codegen_emit(cg, ".globl %s%s", sym_prefix(cg), name);
-    if (node->is_weak) codegen_emit(cg, "%s %s%s", IS_MACOS(cg) ? ".weak_definition" : ".weak", sym_prefix(cg), name);
+    if (!var->is_static && (IS_MACOS(cg) || !var->is_weak)) codegen_emit(cg, ".globl %s%s", sym_prefix(cg), name);
+    if (var->is_weak) codegen_emit(cg, "%s %s%s", IS_MACOS(cg) ? ".weak_definition" : ".weak", sym_prefix(cg), name);
     codegen_emit(cg, ".p2align %d", size_shift(align));
     codegen_emit(cg, "%s%s:", sym_prefix(cg), name);
 
@@ -2384,6 +2494,67 @@ static void free_state(HostState *hs) {
     free(hs->warned);
 }
 
+/**
+ * Checks a function that is not needed in the output, by generating it and
+ * throwing the code away.
+ */
+static void check_function(CodeGenerator *cg, ASTNode *node) {
+    HostState *hs = cg->host;
+    FILE *output = cg->output_file;
+    char *text = NULL;
+    size_t length = 0;
+    int strings = hs->string_count;
+    cg->output_file = open_memstream(&text, &length);
+    if (!cg->output_file) error_fatal("Out of memory in code generator");
+    gen_function(cg, node);
+    fclose(cg->output_file);
+    free(text);
+    cg->output_file = output;
+    while (hs->string_count > strings) free(hs->strings[--hs->string_count]);
+}
+
+/**
+ * Generates every function that belongs in the output. A static inline one is
+ * left out if nothing calls it, as it may call things that don't exist. One
+ * that is only declared inline gets its code from another file (C99, 6.7.4).
+ */
+static void gen_functions(CodeGenerator *cg, ASTNode **decls, int count) {
+    enum { NONE, WANTED, IF_USED, CHECK };
+    int *todo = calloc((size_t)count + 1, sizeof(int));
+    if (!todo) error_fatal("Out of memory in code generator");
+    for (int i = 0; i < count; i++) {
+        if (decls[i]->type != AST_FUNCTION_DECLARATION || !decls[i]->data.function_decl.body) continue;
+        bool all_inline = true, any_inline = false;
+        for (int j = 0; j < count; j++) {
+            if (decls[j]->type != AST_FUNCTION_DECLARATION ||
+                strcmp(decls[j]->data.function_decl.name, decls[i]->data.function_decl.name) != 0) continue;
+            if (!decls[j]->is_inline || decls[j]->is_extern) all_inline = false;
+            if (decls[j]->is_inline) any_inline = true;
+            decls[i]->is_weak |= decls[j]->is_weak;
+        }
+        todo[i] = decls[i]->is_static ? (any_inline && !decls[i]->is_used ? IF_USED : WANTED) :
+                  all_inline ? CHECK : WANTED;
+    }
+    for (int i = 0; i < count; i++) {
+        if (todo[i] != WANTED) continue;
+        gen_function(cg, decls[i]);
+        todo[i] = NONE;
+    }
+    for (bool found = true; found; ) {
+        found = false;
+        for (int i = 0; i < count; i++) {
+            if (todo[i] != IF_USED || !decls[i]->is_used) continue;
+            gen_function(cg, decls[i]);
+            todo[i] = NONE;
+            found = true;
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        if (todo[i] != NONE) check_function(cg, decls[i]);
+    }
+    free(todo);
+}
+
 bool codegen_generate(CodeGenerator *cg, ASTNode *ast) {
     if (!cg || !ast || ast->type != AST_PROGRAM) return false;
 
@@ -2397,24 +2568,9 @@ bool codegen_generate(CodeGenerator *cg, ASTNode *ast) {
     for (int i = 0; i < count; i++) {
         ASTNode *decl = decls[i];
         if (decl->type == AST_FUNCTION_DECLARATION) {
-            ASTNode *previous = find_function(hs, decl->data.function_decl.name);
-            if (previous && previous->data.function_decl.body && decl->data.function_decl.body) {
-                fail(decl, "Function '%s' is defined twice", decl->data.function_decl.name);
-            }
-            hs->functions = grow(hs->functions, hs->function_count, &hs->function_cap, sizeof(ASTNode *));
-            hs->functions[hs->function_count++] = decl;
+            declare_function(cg, decl);
         } else if (decl->type == AST_VAR_DECL || decl->type == AST_VARIABLE_DECLARATION) {
-            CType type;
-            if (!declared_type(cg, decl, &type)) continue;
-            if (find_variable(hs->globals, hs->global_count, decl->data.var_decl.name)) {
-                fail(decl, "Global '%s' is declared twice", decl->data.var_decl.name);
-                continue;
-            }
-            hs->globals = grow(hs->globals, hs->global_count, &hs->global_cap, sizeof(Variable));
-            Variable *var = &hs->globals[hs->global_count++];
-            var->name = strdup(decl->data.var_decl.name);
-            var->type = type;
-            var->offset = 0;
+            declare_global(cg, decl);
         } else if (decl->type != AST_STRUCT && decl->type != AST_UNION &&
                    decl->type != AST_ENUM && decl->type != AST_TYPEDEF) {
             // Type definitions generate no code; anything else needs support.
@@ -2428,18 +2584,30 @@ bool codegen_generate(CodeGenerator *cg, ASTNode *ast) {
                  cg->target.platform == KCC_PLATFORM_LINUX ? "linux" : "bare-metal");
     if (IS_MACOS(cg)) codegen_emit(cg, ".build_version macos, 11, 0");
     codegen_emit(cg, ".text");
-    for (int i = 0; i < count; i++) {
-        if (decls[i]->type == AST_FUNCTION_DECLARATION && decls[i]->data.function_decl.body) {
-            gen_function(cg, decls[i]);
-        }
-    }
+    gen_functions(cg, decls, count);
 
     codegen_emit(cg, "");
     codegen_emit(cg, ".data");
     for (int i = 0; i < count; i++) {
         if (decls[i]->type != AST_VAR_DECL && decls[i]->type != AST_VARIABLE_DECLARATION) continue;
         Variable *var = find_variable(hs->globals, hs->global_count, decls[i]->data.var_decl.name);
-        if (var) gen_global(cg, decls[i], var->type);
+        if (var && var->definition == decls[i]) gen_global(cg, decls[i], var);
+    }
+
+    // Lets the linker leave out weak symbols that no file defines
+    const char *weak = IS_MACOS(cg) ? ".weak_reference" : ".weak";
+    for (int i = 0; i < hs->global_count; i++) {
+        Variable *var = &hs->globals[i];
+        if (var->is_weak && var->is_used && !var->definition) {
+            codegen_emit(cg, "%s %s%s", weak, sym_prefix(cg), var->name);
+        }
+    }
+    for (int i = 0; i < hs->function_count; i++) {
+        const char *name = hs->functions[i]->data.function_decl.name;
+        ASTNode *func = find_function(hs, name);
+        if (func == hs->functions[i] && func->is_weak && func->is_used && !func->data.function_decl.body) {
+            codegen_emit(cg, "%s %s%s", weak, sym_prefix(cg), name);
+        }
     }
 
     if (hs->string_count) {

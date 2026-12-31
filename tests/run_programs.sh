@@ -42,9 +42,11 @@ for arch in $archs; do
     sed -e 's/many_extern/unused/; s/int many(/int many_extern(/; /^int main/,$d' \
         "$tests/programs/calls.c" >"$work/helper.c"
     sed -e 's/^#ifdef KCC_TEST_HELPER/#if 1/' "$tests/programs/calls.c" >"$work/caller.c"
-    { echo '#define HELPER_ONLY'; cat "$tests/programs/struct_calls.c"; } >"$work/struct_helper.c"
-    { echo '#define CALLER_ONLY'; cat "$tests/programs/struct_calls.c"; } >"$work/struct_caller.c"
-    for kind in "" struct_; do
+    for kind in struct_calls linkage; do
+        { echo '#define HELPER_ONLY'; cat "$tests/programs/$kind.c"; } >"$work/${kind}_helper.c"
+        { echo '#define CALLER_ONLY'; cat "$tests/programs/$kind.c"; } >"$work/${kind}_caller.c"
+    done
+    for kind in "" struct_calls_ linkage_; do
         abi="$work/${kind}abi-$arch"
         if "$kcc" -arch "$arch" -c -o "$abi-helper-kcc.o" "$work/${kind}helper.c" >"$abi.log" 2>&1 &&
            "$kcc" -arch "$arch" -c -o "$abi-caller-kcc.o" "$work/${kind}caller.c" >>"$abi.log" 2>&1 &&
@@ -54,13 +56,13 @@ for arch in $archs; do
                 set -- $pair
                 $cc -o "$abi-$1-$2" "$abi-caller-$1.o" "$abi-helper-$2.o" && "$abi-$1-$2" >"$abi-$1-$2.txt"
                 if [ -s "$abi-cc-cc.txt" ] && diff "$abi-cc-cc.txt" "$abi-$1-$2.txt"; then
-                    echo "ok: ${kind}calls, $1 calling $2 ($arch)"
+                    echo "ok: ${kind:-calls_}split, $1 calling $2 ($arch)"
                 else
-                    fail "${kind}calls, $1 calling $2 ($arch)"
+                    fail "${kind:-calls_}split, $1 calling $2 ($arch)"
                 fi
             done
         else
-            fail "${kind}calls ($arch)"; cat "$abi.log"
+            fail "${kind:-calls_}split ($arch)"; cat "$abi.log"
         fi
     done
 done

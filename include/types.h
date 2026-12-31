@@ -521,6 +521,10 @@ struct ASTNode {
     bool is_static;
     bool is_variadic;            // function takes "..."
     bool is_weak;                // weak attribute
+    bool is_extern;
+    bool is_inline;
+    bool is_used;                // called, or has the used attribute
+    struct ASTNode *next_declared;  // the next variable in "int a, b;" outside functions
     int align;                   // from an aligned attribute, or 0
     RecordType *record;          // the type, when it is a struct or union
 

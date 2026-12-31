@@ -56,13 +56,17 @@ typedef struct {
 typedef struct {
     bool packed;
     bool weak;
+    bool used;
     int align;
 } Attributes;
 
 typedef struct TypeName {
     char *name;
     TypeSpec type;
-    bool is_type;   // false for a variable that hides a typedef
+    bool is_type;       // false for a variable that hides a typedef
+    bool is_constant;   // an enum constant, with this value
+    long value;
+    bool is_open;       // its enum is still being read
 } TypeName;
 
 static TypeName *parser_find_name(Parser *parser, const char *name) {
@@ -89,12 +93,15 @@ static void parser_push_name(Parser *parser, const char *name, TypeSpec type, bo
     entry->name = strdup(name);
     entry->type = type;
     entry->is_type = is_type;
+    entry->is_constant = false;
+    entry->value = 0;
+    entry->is_open = false;
 }
 
 static void parser_add_name(Parser *parser, const char *name, TypeSpec type, bool is_type) {
     TypeName *found = parser_find_name(parser, name);
     if (found && found - parser->type_names >= parser->type_scope_start &&
-        (is_type || found->is_type)) {
+        (is_type || found->is_type || found->is_constant)) {
         // C allows repeating a typedef as long as it stays the same
         if (!is_type || !found->is_type || found->type.base != type.base ||
             found->type.depth != type.depth || found->type.array != type.array ||
@@ -107,10 +114,10 @@ static void parser_add_name(Parser *parser, const char *name, TypeSpec type, boo
     parser_push_name(parser, name, type, is_type);
 }
 
-// Notes a new variable or parameter if its name was a type's until now
+// Notes a new variable or parameter if its name was a type's or an enum constant's until now
 static void parser_hide_type(Parser *parser, const char *name) {
     TypeName *found = parser_find_name(parser, name);
-    if (found && found->is_type) parser_add_name(parser, name, (TypeSpec){TYPE_UNKNOWN, 0, 0, NULL}, false);
+    if (found && (found->is_type || found->is_constant)) parser_add_name(parser, name, (TypeSpec){TYPE_UNKNOWN, 0, 0, NULL}, false);
 }
 
 typedef struct {
@@ -151,15 +158,17 @@ static void parser_add_standard_types(Parser *parser) {
 // True if the token can start a type: a keyword, a qualifier or a typedef name
 static bool parser_starts_type(Parser *parser, Token token) {
     return parser_is_type_specifier(token.type) || parser_is_type_qualifier(token.type) ||
-           token.type == TOKEN_STRUCT || token.type == TOKEN_UNION ||
+           token.type == TOKEN_STRUCT || token.type == TOKEN_UNION || token.type == TOKEN_ENUM ||
            parser_is_typedef_name(parser, token);
 }
 
 // Parses an expression that must be an integer constant
-static bool parser_parse_constant(Parser *parser, long *value) {
+static bool parser_parse_constant(Parser *parser, long *value, DataType *type) {
     int line = parser->current_token.line, column = parser->current_token.column;
+    DataType ignored;
+    if (!type) type = &ignored;
     ASTNode *node = parser_parse_conditional_expression(parser);
-    bool known = node && codegen_const_value(node, parser->lexer->char_unsigned, value);
+    bool known = node && codegen_const_value(node, parser->lexer->char_unsigned, value, type);
     if (node && !known) error_syntax(line, column, "Expected a constant that kcc can evaluate");
     ast_destroy(node);
     return known;
@@ -169,7 +178,7 @@ static bool parser_parse_constant(Parser *parser, long *value) {
 // ignored; one that would change the program and isn't supported is an error.
 static void parser_parse_attributes(Parser *parser, Attributes *attributes) {
     static const char *ignored[] = {
-        "format", "unused", "used", "noreturn", "always_inline", "noinline", "const", "pure",
+        "format", "unused", "noreturn", "always_inline", "noinline", "const", "pure",
         "nonnull", "warn_unused_result", "cold", "hot", "deprecated", "malloc", "returns_nonnull",
         "fallthrough", "may_alias", NULL
     };
@@ -199,11 +208,13 @@ static void parser_parse_attributes(Parser *parser, Attributes *attributes) {
                 attributes->packed = true;
             } else if (strcmp(name, "weak") == 0) {
                 attributes->weak = true;
+            } else if (strcmp(name, "used") == 0) {
+                attributes->used = true;
             } else if (strcmp(name, "aligned") == 0) {
                 long align = 16;
                 if (parser_match(parser, TOKEN_LPAREN)) {
                     parser_advance(parser);
-                    parser_parse_constant(parser, &align);
+                    parser_parse_constant(parser, &align, NULL);
                     parser_expect(parser, TOKEN_RPAREN);
                 }
                 if (align < 1 || align > 65536 || (align & (align - 1))) {
@@ -376,6 +387,10 @@ static TypeSpec parser_parse_record(Parser *parser) {
         TypeName *found = parser_find_name(parser, tag);
         // A definition, or "struct tag;", belongs to the innermost scope
         bool here = found && found - parser->type_names >= parser->type_scope_start;
+        if (found && !found->type.record) {
+            error_syntax(line, column, "'%s' is an enum", tag + 7);
+            found = NULL;
+        }
         if (found && (here || !(parser_match(parser, TOKEN_LBRACE) ||
                                 parser_match(parser, TOKEN_SEMICOLON)))) {
             type.record = found->type.record;
@@ -417,7 +432,117 @@ static TypeSpec parser_parse_record(Parser *parser) {
     return type;
 }
 
+// Parses "enum tag", "enum { ... }" or both. An enum is an integer type, chosen
+// the way GCC and Clang do: unsigned int unless a constant doesn't fit in it.
+static TypeSpec parser_parse_enum(Parser *parser) {
+    int line = parser->current_token.line, column = parser->current_token.column;
+    TypeSpec type = {TYPE_UNSIGNED_INT, 0, 0, NULL};
+    Attributes attributes = {0};
+    parser_advance(parser);
+    parser_parse_attributes(parser, &attributes);
+
+    char tag[300] = "";
+    if (parser_match(parser, TOKEN_IDENTIFIER)) {
+        snprintf(tag, sizeof(tag), "struct %s", parser->current_token.value);
+        parser_advance(parser);
+        TypeName *found = parser_find_name(parser, tag);
+        bool here = found && found - parser->type_names >= parser->type_scope_start;
+        if (!parser_match(parser, TOKEN_LBRACE)) {
+            if (found && !found->type.record) return found->type;
+            error_syntax(line, column, found ? "'%s' is a struct or union" :
+                         "enum '%s' is used before its constants are known", tag + 7);
+            return type;
+        }
+        if (here) error_syntax(line, column, "'%s' is defined twice", tag + 7);
+    } else if (!parser_match(parser, TOKEN_LBRACE)) {
+        error_syntax(line, column, "Expected a name or '{' after enum");
+        return type;
+    }
+    parser_expect(parser, TOKEN_LBRACE);
+
+    int first = parser->type_name_count;
+    long next = 0, lowest = 0;
+    unsigned long highest = 0;
+    DataType next_type = TYPE_INT;
+    if (parser_match(parser, TOKEN_RBRACE)) error_syntax(line, column, "An enum needs at least one constant");
+    while (!parser_match(parser, TOKEN_RBRACE) && !parser_match(parser, TOKEN_EOF)) {
+        if (!parser_match(parser, TOKEN_IDENTIFIER) || parser_reject_reserved(parser)) {
+            if (!parser_match(parser, TOKEN_IDENTIFIER)) {
+                error_syntax(parser->current_token.line, parser->current_token.column,
+                             "Expected the name of an enum constant");
+            }
+            while (!parser_match(parser, TOKEN_RBRACE) && !parser_match(parser, TOKEN_EOF)) {
+                parser_advance(parser);
+            }
+            break;
+        }
+        char *name = strdup(parser->current_token.value);
+        parser_advance(parser);
+        parser_parse_attributes(parser, &(Attributes){0});
+        if (parser_match(parser, TOKEN_ASSIGN)) {
+            parser_advance(parser);
+            parser_parse_constant(parser, &next, &next_type);
+        }
+        // Only an unsigned long can hold a number past the top of long, kept here as negative
+        bool past_long = next < 0 && next_type == TYPE_UNSIGNED_LONG;
+        if (next < 0 && !past_long) {
+            if (next < lowest) lowest = next;
+        } else if ((unsigned long)next > highest) {
+            highest = (unsigned long)next;
+        }
+
+        TypeSpec constant = {past_long ? TYPE_UNSIGNED_LONG : next >= INT_MIN && next <= INT_MAX ? TYPE_INT :
+                             next_type == TYPE_UNSIGNED_LONG ? next_type :
+                             next_type == TYPE_UNSIGNED_INT && next <= UINT_MAX ? next_type : TYPE_LONG, 0, 0, NULL};
+        int count = parser->type_name_count;
+        parser_add_name(parser, name, constant, false);
+        if (parser->type_name_count > count) {
+            parser->type_names[count].is_constant = true;
+            parser->type_names[count].value = next;
+            parser->type_names[count].is_open = true;
+        } else {
+            error_syntax(parser->current_token.line, parser->current_token.column,
+                         "'%s' is already declared in this scope", name);
+        }
+        free(name);
+
+        if (!parser_match(parser, TOKEN_COMMA)) break;
+        parser_advance(parser);
+        if ((next == LONG_MAX || (past_long && next == -1)) && parser_match(parser, TOKEN_IDENTIFIER) &&
+            parser->peek_token.type != TOKEN_ASSIGN) {
+            error_syntax(parser->current_token.line, parser->current_token.column,
+                         "The value of '%s' is too large", parser->current_token.value);
+        }
+        next = (long)((unsigned long)next + 1);
+    }
+    parser_expect(parser, TOKEN_RBRACE);
+    parser_parse_attributes(parser, &attributes);
+
+    bool all_int = lowest >= INT_MIN && highest <= INT_MAX;
+    if (lowest < 0) {
+        if (highest > LONG_MAX) error_syntax(line, column, "No type can hold all the constants of this enum");
+        type.base = attributes.packed && lowest >= SCHAR_MIN && highest <= SCHAR_MAX ? TYPE_SIGNED_CHAR :
+                    attributes.packed && lowest >= SHRT_MIN && highest <= SHRT_MAX ? TYPE_SHORT :
+                    all_int ? TYPE_INT : TYPE_LONG;
+    } else {
+        type.base = attributes.packed && highest <= UCHAR_MAX ? TYPE_UNSIGNED_CHAR :
+                    attributes.packed && highest <= USHRT_MAX ? TYPE_UNSIGNED_SHORT :
+                    highest <= UINT_MAX ? TYPE_UNSIGNED_INT : TYPE_UNSIGNED_LONG;
+    }
+    if (attributes.align) error_syntax(line, column, "An alignment is not supported on an enum");
+    // The constants are ints if they all fit; otherwise each has the enum's type
+    for (int i = first; i < parser->type_name_count; i++) {
+        TypeName *entry = &parser->type_names[i];
+        if (!entry->is_open) continue;
+        entry->type.base = all_int ? TYPE_INT : type.base;
+        entry->is_open = false;
+    }
+    if (tag[0]) parser_push_name(parser, tag, type, false);
+    return type;
+}
+
 static TypeSpec parser_parse_base_type(Parser *parser) {
+    if (parser_match(parser, TOKEN_ENUM)) return parser_parse_enum(parser);
     if (parser_match(parser, TOKEN_STRUCT) || parser_match(parser, TOKEN_UNION)) {
         return parser_parse_record(parser);
     }
@@ -446,7 +571,7 @@ static int parser_parse_array_size(Parser *parser) {
     long count = -1;
     parser_expect(parser, TOKEN_LBRACKET);
     if (!parser_match(parser, TOKEN_RBRACKET)) {
-        if (!parser_parse_constant(parser, &count)) {
+        if (!parser_parse_constant(parser, &count, NULL)) {
             count = 1;      // already reported
         } else if (count <= 0 || count > INT_MAX) {
             error_syntax(line, column, "The size of an array must be a positive number");
@@ -765,7 +890,12 @@ ASTNode *parser_parse_program(Parser *parser) {
         }
 
         if (declaration) {
-            ast_add_declaration(program, declaration);
+            while (declaration) {
+                ASTNode *next = declaration->next_declared;
+                declaration->next_declared = NULL;
+                ast_add_declaration(program, declaration);
+                declaration = next;
+            }
         } else {
             // Skip to next potential declaration with safety check
             int skip_line = parser->current_token.line;
@@ -802,16 +932,41 @@ ASTNode *parser_parse_program(Parser *parser) {
     return program;
 }
 
-ASTNode *parser_parse_declaration(Parser *parser) {
-    bool is_static = false, is_extern = false;
-    while (parser_match(parser, TOKEN_STATIC) || parser_match(parser, TOKEN_EXTERN)) {
-        if (parser_match(parser, TOKEN_STATIC)) is_static = true;
-        else is_extern = true;
+// What can come before or after the type in a declaration
+typedef struct {
+    bool is_static, is_extern, is_inline;
+    TypeQualifier qualifiers;
+    Attributes attributes;
+} Specifiers;
+
+static void parser_parse_specifiers(Parser *parser, Specifiers *specifiers) {
+    while (true) {
+        const char *word = parser_match(parser, TOKEN_IDENTIFIER) ? parser->current_token.value : "";
+        if (parser_match(parser, TOKEN_STATIC)) {
+            specifiers->is_static = true;
+        } else if (parser_match(parser, TOKEN_EXTERN)) {
+            specifiers->is_extern = true;
+        } else if (strcmp(word, "inline") == 0 || strcmp(word, "__inline") == 0 ||
+                   strcmp(word, "__inline__") == 0) {
+            specifiers->is_inline = true;
+        } else if (strcmp(word, "__attribute__") == 0 || strcmp(word, "__attribute") == 0) {
+            parser_parse_attributes(parser, &specifiers->attributes);
+            continue;
+        } else if (parser_is_type_qualifier(parser->current_token.type)) {
+            specifiers->qualifiers |= parser_parse_type_qualifiers(parser);
+            continue;
+        } else if (strcmp(word, "_Noreturn") != 0) {
+            return;
+        }
         parser_advance(parser);
     }
-    Attributes attributes = {0};
-    parser_parse_attributes(parser, &attributes);
-    TypeQualifier qualifiers = parser_parse_type_qualifiers(parser);
+}
+
+// Parses a declaration outside a function, or an extern one inside it
+ASTNode *parser_parse_declaration(Parser *parser) {
+    Specifiers specifiers = {0};
+    int start_line = parser->current_token.line, start_column = parser->current_token.column;
+    parser_parse_specifiers(parser, &specifiers);
 
     if (!parser_starts_type(parser, parser->current_token)) {
         parser_reject_reserved(parser);
@@ -819,14 +974,17 @@ ASTNode *parser_parse_declaration(Parser *parser) {
     }
     TypeSpec type = parser_parse_base_type(parser);
 
-    // Qualifiers may follow the type too ("int const x")
-    qualifiers |= parser_parse_type_qualifiers(parser);
-
-    if (type.record && parser_match(parser, TOKEN_SEMICOLON)) {
-        parser_advance(parser);     // only declares the type
-        return ast_create_struct(type.record->tag);
+    // They may follow the type too ("int const x")
+    parser_parse_specifiers(parser, &specifiers);
+    if (specifiers.is_static && specifiers.is_extern) {
+        error_syntax(start_line, start_column, "A declaration cannot be both static and extern");
     }
-    parser_parse_attributes(parser, &attributes);
+
+    if (parser_match(parser, TOKEN_SEMICOLON)) {
+        parser_advance(parser);     // only declares the type
+        return ast_create_struct(type.record ? type.record->tag : NULL);
+    }
+    TypeSpec base = type;
 
     // The stars belong to the declarator, but a function needs them as well,
     // so parse them here and hand them on.
@@ -841,8 +999,11 @@ ASTNode *parser_parse_declaration(Parser *parser) {
         if (func) {
             func->pointer_depth = type.depth;
             func->record = type.record;
-            func->is_weak |= attributes.weak;
-            func->is_static = is_static;
+            func->is_weak |= specifiers.attributes.weak;
+            func->is_used |= specifiers.attributes.used;
+            func->is_static = specifiers.is_static;
+            func->is_extern = specifiers.is_extern;
+            func->is_inline = specifiers.is_inline;
             func->line = line;
             func->column = column;
         }
@@ -850,20 +1011,27 @@ ASTNode *parser_parse_declaration(Parser *parser) {
         return func;
     }
 
-    ASTNode *var = parser_parse_declarator(parser, type, qualifiers);
-    if (!var) return NULL;
-    var->is_static = is_static;
-    var->is_weak |= attributes.weak;
-    if (attributes.align > var->align) var->align = attributes.align;
-    if (is_extern) {
-        error_syntax(var->line, var->column, "extern variables are not supported");
-    }
-    if (parser_match(parser, TOKEN_COMMA)) {
-        error_syntax(parser->current_token.line, parser->current_token.column,
-                     "Declare one global variable per statement");
+    if (specifiers.is_inline) error_syntax(start_line, start_column, "Only a function can be inline");
+    ASTNode *first = NULL, **link = &first;
+    while (true) {
+        ASTNode *var = parser_parse_declarator(parser, type, specifiers.qualifiers);
+        if (!var) {
+            // Skip the rest, so that it isn't read as another declaration
+            if (first) parser_skip_member(parser);
+            return first;
+        }
+        var->is_static = specifiers.is_static;
+        var->is_extern = specifiers.is_extern;
+        var->is_weak |= specifiers.attributes.weak;
+        if (specifiers.attributes.align > var->align) var->align = specifiers.attributes.align;
+        *link = var;
+        link = &var->next_declared;
+        if (!parser_match(parser, TOKEN_COMMA)) break;
+        parser_advance(parser);
+        type = base;                // each name has its own stars
     }
     parser_expect(parser, TOKEN_SEMICOLON);
-    return var;
+    return first;
 }
 
 // Helper function to create variable declaration with qualifiers
@@ -1418,6 +1586,14 @@ ASTNode *parser_parse_primary_expression(Parser *parser) {
         }
         case TOKEN_IDENTIFIER: {
             parser_reject_reserved(parser);
+            TypeName *constant = parser_find_name(parser, parser->current_token.value);
+            if (constant && constant->is_constant) {
+                primary = ast_create_number(constant->value, constant->type.base);
+                primary->line = parser->current_token.line;
+                primary->column = parser->current_token.column;
+                parser_advance(parser);
+                break;
+            }
             primary = ast_create_identifier(parser->current_token.value);
             primary->line = parser->current_token.line;
             primary->column = parser->current_token.column;
@@ -1615,6 +1791,7 @@ ASTNode *parser_parse_function(Parser *parser, DataType return_type, char *name)
     Attributes attributes = {0};
     parser_parse_attributes(parser, &attributes);
     func->is_weak = attributes.weak;
+    func->is_used = attributes.used;
 
     if (parser_match(parser, TOKEN_LBRACE)) {
         func->data.function_decl.body = parser_parse_compound_statement(parser);
@@ -1792,7 +1969,7 @@ ASTNode *parser_parse_compound_statement(Parser *parser) {
             TypeSpec var_type = parser_parse_base_type(parser);
             qualifiers |= parser_parse_type_qualifiers(parser);
 
-            while (!(var_type.record && parser_match(parser, TOKEN_SEMICOLON))) {
+            while (!parser_match(parser, TOKEN_SEMICOLON)) {
                 ASTNode *var = parser_parse_declarator(parser, var_type, qualifiers);
                 if (!var) break;
                 ast_add_statement(compound, var);
@@ -1800,7 +1977,16 @@ ASTNode *parser_parse_compound_statement(Parser *parser) {
                 parser_advance(parser);
             }
             parser_expect(parser, TOKEN_SEMICOLON);
-        } else if (parser_match(parser, TOKEN_STATIC) || parser_match(parser, TOKEN_EXTERN)) {
+        } else if (parser_match(parser, TOKEN_EXTERN)) {
+            ASTNode *declaration = parser_parse_declaration(parser);
+            if (!declaration) parser_skip_member(parser);       // already reported
+            while (declaration) {
+                ASTNode *next = declaration->next_declared;
+                declaration->next_declared = NULL;
+                ast_add_statement(compound, declaration);
+                declaration = next;
+            }
+        } else if (parser_match(parser, TOKEN_STATIC)) {
             error_syntax(parser->current_token.line, parser->current_token.column,
                          "'%s' is not supported inside a function",
                          token_type_to_string(parser->current_token.type));
@@ -2021,10 +2207,7 @@ ASTNode *parser_parse_typedef(Parser *parser) {
 
     ASTNode *base_node = NULL;
     TypeSpec base = {TYPE_UNKNOWN, 0, 0, NULL};
-    if (parser_match(parser, TOKEN_ENUM)) {
-        base.base = TYPE_ENUM;
-        base_node = parser_parse_enum(parser);
-    } else if (parser_starts_type(parser, parser->current_token)) {
+    if (parser_starts_type(parser, parser->current_token)) {
         base = parser_parse_base_type(parser);
         base_node = ast_create_basic_type(base.base);
     } else {
@@ -2069,93 +2252,11 @@ ASTNode *parser_parse_typedef(Parser *parser) {
     return typedef_node;
 }
 
-// Parse enum declarations
-ASTNode *parser_parse_enum(Parser *parser) {
-    parser_advance(parser); // consume 'enum'
-
-    char *enum_name = NULL;
-    if (parser_match(parser, TOKEN_IDENTIFIER)) {
-        enum_name = strdup(parser->current_token.value);
-        parser_advance(parser);
-    }
-
-    ASTNode *enum_node = ast_create_enum(enum_name);
-
-    // If there's a body, parse it
-    if (parser_match(parser, TOKEN_LBRACE)) {
-        parser_advance(parser);
-
-        int enum_value = 0;
-        while (!parser_match(parser, TOKEN_RBRACE) && !parser_match(parser, TOKEN_EOF)) {
-            if (!parser_match(parser, TOKEN_IDENTIFIER)) {
-                error_syntax(parser->current_token.line, parser->current_token.column,
-                            "Expected enum constant name");
-                break;
-            }
-
-            char *const_name = strdup(parser->current_token.value);
-            parser_advance(parser);
-
-            // Check for explicit value assignment
-            if (parser_match(parser, TOKEN_ASSIGN)) {
-                parser_advance(parser);
-                if (parser_match(parser, TOKEN_NUMBER)) {
-                    enum_value = atoi(parser->current_token.value);
-                    parser_advance(parser);
-                } else {
-                    error_syntax(parser->current_token.line, parser->current_token.column,
-                                "Expected enum value");
-                    free(const_name);
-                    break;
-                }
-            }
-
-            ASTNode *enum_const = ast_create_enum_constant(const_name, enum_value);
-            ast_add_enum_constant(enum_node, enum_const);
-
-            enum_value++; // Auto-increment for next constant
-            free(const_name);
-
-            if (parser_match(parser, TOKEN_COMMA)) {
-                parser_advance(parser);
-                // Allow trailing comma
-                if (parser_match(parser, TOKEN_RBRACE)) {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-
-        parser_expect(parser, TOKEN_RBRACE);
-    }
-
-    if (enum_name) free(enum_name);
-    return enum_node;
-}
-
 // Updated declaration parser to handle new types
 ASTNode *parser_parse_declaration_extended(Parser *parser) {
     // Check for typedef first
     if (parser_match(parser, TOKEN_TYPEDEF)) {
         return parser_parse_typedef(parser);
-    }
-
-    if (parser_match(parser, TOKEN_ENUM)) {
-        ASTNode *enum_node = parser_parse_enum(parser);
-        // Handle variable declarations with this enum type
-        if (parser_match(parser, TOKEN_IDENTIFIER)) {
-            char *var_name = strdup(parser->current_token.value);
-            parser_advance(parser);
-            parser_expect(parser, TOKEN_SEMICOLON);
-
-            ASTNode *var_decl = ast_create_var_decl_with_type_node(enum_node, var_name);
-            free(var_name);
-            return var_decl;
-        } else {
-            parser_expect(parser, TOKEN_SEMICOLON);
-            return enum_node;
-        }
     }
 
     // Fall back to original declaration parsing for basic types
@@ -2526,7 +2627,7 @@ ASTNode* parser_parse_array_literal(Parser* parser) {
             } else if (parser_match(parser, TOKEN_LBRACKET)) {
                 int index_line = parser->current_token.line, index_column = parser->current_token.column;
                 parser_advance(parser);
-                if (parser_parse_constant(parser, &index) && (index < 0 || index >= INT_MAX)) {
+                if (parser_parse_constant(parser, &index, NULL) && (index < 0 || index >= INT_MAX)) {
                     error_syntax(index_line, index_column, "This array index is out of range");
                     index = -1;
                 }
