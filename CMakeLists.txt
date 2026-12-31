@@ -244,6 +244,7 @@ set(SHARED_SOURCES
         src/ast.c
         src/codegen.c
         src/host_codegen.c
+        src/arm_tidy.c
         src/error.c
         src/symbol_table.c
         src/preprocessor.c

@@ -312,6 +312,7 @@ kcc/
 │   ├── ast.c
 │   ├── codegen.c
 │   ├── host_codegen.c     # ARM64 and x86-64 code generator
+│   ├── arm_tidy.c         # Shortens the ARM64 code
 │   ├── multiarch_codegen.c
 │   ├── sh2_*.c            # SH-2 codegen, optimizer, register allocator
 │   ├── sh4_*.c            # SH-4 codegen, optimizer, register allocator
@@ -378,7 +379,7 @@ kcc/
 ## Known Limitations
 
 * Objective-C support is **highly experimental**.
-* No general optimizations performed on host targets (SH-2/SH-4 have dedicated optimizer passes).
+* ARM64 code is always shortened (values kept in registers, no needless instructions), but variables stay in memory. x86-64 code is not optimized (SH-2/SH-4 have dedicated optimizer passes).
 * Limited standard library support.
 * Preprocessor lacks complex macro handling.
 * Inline assembly not supported.

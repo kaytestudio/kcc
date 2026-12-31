@@ -10,11 +10,15 @@
  * aligned for calls at all times. Locals live below the frame pointer.
  * An expression whose value is a struct or union leaves its address instead.
  *
+ * On arm64, arm_tidy.c then shortens each function; lines starting with \001
+ * tell it what the instructions alone don't.
+ *
  * Anything the generator cannot translate is reported as an error; it never
  * emits a placeholder and carries on.
  */
 
 #include "kcc.h"
+#include "arm_tidy.h"
 #include "builtins.h"
 
 #include <stdint.h>
@@ -810,6 +814,7 @@ static void emit_address_of(CodeGenerator *cg, const char *name, bool is_here, b
 static void emit_global_address(CodeGenerator *cg, Variable *var) {
     var->is_used = true;
     emit_address_of(cg, var->name, var->definition != NULL, var->is_weak);
+    if (IS_ARM(cg)) codegen_emit(cg, "\001align %d", var->type.unaligned ? 1 : type_align(var->type));
 }
 
 static CType function_type(ASTNode *func) {
@@ -1959,6 +1964,20 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
     if (in_memory) emit_local_address_in(cg, result_slot, 8, "%rdi");
 #undef TEMP_OFFSET
 
+    if (IS_ARM(cg)) {
+        // Small numbers only need their low half, except where the other side can't tell their type
+        uint32_t narrow = 0, wide = in_memory ? 1u << 8 : 0, vectors = 0;
+        for (int i = 0; i < count; i++) {
+            bool is_small = i < named && !is_record(types[i]) && scalar_size(types[i]) <= 4;
+            for (int j = 0; j < places[i].count; j++) {
+                uint32_t bit = 1u << places[i].pieces[j].reg;
+                if (places[i].pieces[j].is_vector) vectors |= bit;
+                else if (is_small && !places[i].by_address) narrow |= bit;
+                else wide |= bit;
+            }
+        }
+        codegen_emit(cg, "\001call %u %u %u", narrow, wide, vectors);
+    }
     if (callee) {
         // Its address was kept below the temporaries
         codegen_emit(cg, IS_ARM(cg) ? "    ldr x16, [sp, #%d]" : "    movq %d(%%rsp), %%r11", area + 16 * count);
@@ -3255,6 +3274,13 @@ static char *fill_asm(CodeGenerator *cg, ASTNode *node, AsmPlace *places) {
     return text;
 }
 
+/** Writes the text of an asm that uses the registers in `reads`. */
+static void emit_asm(CodeGenerator *cg, const char *text, uint32_t reads) {
+    if (IS_ARM(cg)) codegen_emit(cg, "\001asm %u", reads);
+    codegen_emit(cg, "    %s", text);
+    if (IS_ARM(cg)) codegen_emit(cg, "\001end");
+}
+
 static void gen_asm(CodeGenerator *cg, ASTNode *node) {
     int count = node->data.asm_stmt.operand_count, outputs = node->data.asm_stmt.output_count;
     AsmOperand *operands = node->data.asm_stmt.operands;
@@ -3341,6 +3367,7 @@ static void gen_asm(CodeGenerator *cg, ASTNode *node) {
     }
 #define TEMP_OFFSET(i) (16 * (temporaries - 1 - (i)))
     int saved[32] = {0};
+    uint32_t loaded = 0;
     for (int reg = 0; reg < 32; reg++) {
         if (!(taken & (1u << reg)) || !is_preserved(cg, reg)) continue;
         saved[reg] = add_local(cg, "", make_type(TYPE_LONG, 0), 8)->offset;
@@ -3353,12 +3380,13 @@ static void gen_asm(CodeGenerator *cg, ASTNode *node) {
         bool loads = place->kind == ASM_MEMORY || (place->kind == ASM_REGISTER && (!place->is_output || place->reads));
         if (!loads) continue;
         int offset = TEMP_OFFSET(place->kind == ASM_MEMORY ? place->address : place->value);
+        loaded |= 1u << place->reg;
         if (IS_ARM(cg)) codegen_emit(cg, "    ldr x%d, [sp, #%d]", place->reg, offset);
         else codegen_emit(cg, "    movq %d(%%rsp), %%%s", offset, x86_register_names[place->reg][3]);
     }
 
     char *text = fill_asm(cg, node, places);
-    if (*text) codegen_emit(cg, "    %s", text);
+    if (*text) emit_asm(cg, text, loaded);
     free(text);
 
     for (int i = 0; i < outputs; i++) {
@@ -3546,7 +3574,7 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
             char *code = strdup(node->data.asm_stmt.code);
             if (!code) error_fatal("Out of memory in code generator");
             codegen_decode_string(node->data.asm_stmt.code, code);
-            codegen_emit(cg, "    %s", code);
+            emit_asm(cg, code, ~0u);
             free(code);
             break;
         }
@@ -3690,6 +3718,9 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
         free(hs->labels[i].name);
     }
     hs->in_function = false;
+    emit_const(cg, 0);      // falling off the end of main returns 0
+    emit_label(cg, hs->return_label);
+    if (is_floating(hs->return_type)) emit_move_bits(cg, false, hs->return_type.base, true);
     fclose(cg->output_file);
     cg->output_file = output;
 
@@ -3720,12 +3751,16 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
         codegen_emit(cg, "    movq %%rsp, %%rbp");
         if (frame) codegen_emit(cg, "    subq $%d, %%rsp", frame);
     }
-    fwrite(body, 1, body_size, cg->output_file);
+    if (IS_ARM(cg) && !error_has_errors()) {
+        ArmResult result = {0};
+        if (is_record(hs->return_type)) result = (ArmResult){8, true, 0xf};
+        else if (is_floating(hs->return_type)) result.vectors = 1;
+        else if (!is_void(hs->return_type)) result.size = scalar_size(hs->return_type) == 8 ? 8 : 4;
+        arm_tidy(cg->output_file, body, body_size, frame, &cg->label_counter, label_prefix(cg), result);
+    } else {
+        fwrite(body, 1, body_size, cg->output_file);
+    }
     free(body);
-
-    emit_const(cg, 0);      // falling off the end of main returns 0
-    emit_label(cg, hs->return_label);
-    if (is_floating(hs->return_type)) emit_move_bits(cg, false, hs->return_type.base, true);
     if (IS_ARM(cg)) {
         codegen_emit(cg, "    mov sp, x29");
         codegen_emit(cg, "    ldp x29, x30, [sp], #16");
