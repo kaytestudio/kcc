@@ -236,13 +236,14 @@ ASTNode *ast_create_identifier(const char *name) {
     return node;
 }
 
-ASTNode *ast_create_number(int value) {
+ASTNode *ast_create_number(long value, DataType type) {
     ASTNode *node = malloc(sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
     node->type = AST_NUMBER_LITERAL;
     node->data.number.value = value;
+    node->data.number.type = type;
 
     return node;
 }

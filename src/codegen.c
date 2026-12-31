@@ -324,7 +324,7 @@ void codegen_visit_node(CodeGenerator *codegen, ASTNode *node) {
             codegen_emit(codegen, "%s", node->data.identifier.name);
             break;
         case AST_NUMBER_LITERAL:
-            codegen_emit(codegen, "%d", node->data.number.value);
+            codegen_emit(codegen, "%ld", node->data.number.value);
             break;
         case AST_BASIC_TYPE:
             switch (node->data.basic_type.type) {
@@ -690,7 +690,7 @@ void codegen_generate_node(CodeGenerator *codegen, ASTNode *node) {
             codegen_emit(codegen, "%s", node->data.identifier.name);
             break;
         case AST_NUMBER_LITERAL:
-            codegen_emit(codegen, "%d", node->data.number.value);
+            codegen_emit(codegen, "%ld", node->data.number.value);
             break;
         case AST_STRING_LITERAL:
             codegen_emit(codegen, "\"%s\"", node->data.string.value);

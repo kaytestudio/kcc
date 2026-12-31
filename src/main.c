@@ -190,6 +190,7 @@ int compile_file(const char *input_file, const char *output_file, CompilerOption
     if (opts->debug) debug_print_tokens(source, input_file);
 
     lexer = lexer_create(source, input_file);
+    if (lexer) lexer->char_unsigned = codegen_char_is_unsigned(opts->target);
     parser = lexer ? parser_create(lexer) : NULL;
     if (!parser) goto cleanup;
     ast = parser_parse_program(parser);

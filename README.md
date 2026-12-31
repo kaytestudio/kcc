@@ -121,15 +121,16 @@ for each CPU and compares the results with the system compiler's.
 
 ### What the ARM64/x86-64 compiler accepts
 
-- `int`, `char`, `long` (and `long long`), `void`, pointers, one-dimensional arrays, `const`
+- `char`, `short`, `int`, `long` (and `long long`), each also `signed` or `unsigned`, `void`, pointers, one-dimensional arrays, `const`
 - Functions, prototypes, recursion, calls to the C library including `printf`
-- `if`, `while`, `for`, `break`, `continue`, `return`; all operators except `&=`, `|=`, `^=`, `<<=`, `>>=` and the comma operator
+- `if`, `while`, `for`, `break`, `continue`, `return`; all operators except the comma operator
+- `typedef`; `size_t`, `uint8_t` and the other fixed-size types are always known
 - Casts, `sizeof(type)`, global variables, string and character literals
 - Inline assembly without operands: `asm("...")`, also with `volatile` and a list of changed registers
 - `#define` without parameters, `#if`/`#ifdef`/`#elif`/`#else`, `#include "file"`; system headers are skipped
 
-Not yet supported, and reported as errors: `struct`, `union`, `enum` and `typedef` in use,
-`switch`, `do`, `goto`, `float`, `double`, `short`, `unsigned`, function pointers,
+Not yet supported, and reported as errors: `struct`, `union` and `enum` in use,
+`switch`, `do`, `goto`, `float`, `double`, function pointers,
 multi-dimensional arrays, macros with parameters, operands in inline assembly, and Objective-C.
 
 ### Windows with OpenZinc

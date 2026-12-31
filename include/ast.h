@@ -35,7 +35,7 @@ ASTNode *ast_create_binary_expr(TokenType operator, ASTNode *left, ASTNode *righ
 ASTNode *ast_create_unary_expr(TokenType operator, ASTNode *operand);
 ASTNode *ast_create_call_expr(const char *function_name);
 ASTNode *ast_create_identifier(const char *name);
-ASTNode *ast_create_number(int value);
+ASTNode *ast_create_number(long value, DataType type);
 ASTNode *ast_create_string(const char *value);
 ASTNode *ast_create_assignment(const char *variable, ASTNode *value);
 

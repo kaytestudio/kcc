@@ -5,8 +5,8 @@
  * The target is chosen at run time (codegen->target), so one kcc binary can
  * generate code for either CPU whichever one it runs on.
  *
- * Model: every expression leaves its value in x0 / rax, sign-extended to 64
- * bits. Temporaries go on the stack in 16-byte slots, which keeps the stack
+ * Model: every expression leaves its value in x0 / rax, extended to 64 bits:
+ * with zeros if its type is unsigned, otherwise with copies of the sign. Temporaries go on the stack in 16-byte slots, which keeps the stack
  * aligned for calls at all times. Locals live below the frame pointer.
  *
  * Anything the generator cannot translate is reported as an error; it never
@@ -124,19 +124,59 @@ static bool is_pointer(CType type) { return type.ptr > 0 && !type.array; }
 static bool is_void(CType type) { return type.base == TYPE_VOID && type.ptr == 0; }
 
 static bool is_supported(CType type) {
-    return type.base == TYPE_INT || type.base == TYPE_CHAR ||
-           type.base == TYPE_LONG || type.base == TYPE_VOID;
+    return type.base == TYPE_VOID || data_type_size(type.base) > 0;
+}
+
+static bool is_char(CType type) {
+    return type.ptr == 0 && data_type_size(type.base) == 1;
+}
+
+/** Plain char is signed on every x86-64 system and on Apple's arm64, but not on other arm64 ones. */
+bool codegen_char_is_unsigned(KccTarget target) {
+    return target.arch == KCC_ARCH_ARM64 && target.platform != KCC_PLATFORM_MACOS;
+}
+
+static bool is_unsigned(CodeGenerator *cg, CType type) {
+    if (type.ptr > 0 || type.array) return true;
+    switch (type.base) {
+        case TYPE_CHAR:
+            return codegen_char_is_unsigned(cg->target);
+        case TYPE_UNSIGNED_CHAR:
+        case TYPE_UNSIGNED_SHORT:
+        case TYPE_UNSIGNED_INT:
+        case TYPE_UNSIGNED_LONG:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/** Types smaller than int become int in expressions; int holds all their values. */
+static DataType promote(DataType type) {
+    return data_type_size(type) < 4 ? TYPE_INT : type;
+}
+
+/** The type C converts both operands of an arithmetic operator to. */
+static DataType common_type(DataType a, DataType b) {
+    a = promote(a);
+    b = promote(b);
+    if (a == TYPE_UNSIGNED_LONG || b == TYPE_UNSIGNED_LONG) return TYPE_UNSIGNED_LONG;
+    if (a == TYPE_LONG || b == TYPE_LONG) return TYPE_LONG;
+    if (a == TYPE_UNSIGNED_INT || b == TYPE_UNSIGNED_INT) return TYPE_UNSIGNED_INT;
+    return TYPE_INT;
 }
 
 /** Size of one value (one element, for an array). */
 static int scalar_size(CType type) {
     if (type.ptr > 0) return 8;
-    switch (type.base) {
-        case TYPE_CHAR: return 1;
-        case TYPE_LONG: return 8;
-        case TYPE_VOID: return 1;   // GNU-style void* arithmetic
-        default:        return 4;
-    }
+    if (type.base == TYPE_VOID) return 1;   // GNU-style void* arithmetic
+    int size = data_type_size(type.base);
+    return size ? size : 4;                 // an unsupported type, already reported
+}
+
+/** How far to shift to multiply by an element size (1, 2, 4 or 8). */
+static int size_shift(int size) {
+    return size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3;
 }
 
 /** Size of what a pointer points at. */
@@ -266,9 +306,20 @@ static void emit_symbol_address(CodeGenerator *cg, const char *prefix, const cha
 
 /** Replaces the address in x0 / rax with the value stored there. */
 static void emit_load(CodeGenerator *cg, CType type) {
+    bool zero = is_unsigned(cg, type);
     switch (scalar_size(type)) {
-        case 1: EMIT(cg, "ldrsb x0, [x0]", "movsbq (%rax), %rax"); break;
-        case 4: EMIT(cg, "ldrsw x0, [x0]", "movslq (%rax), %rax"); break;
+        case 1:
+            if (zero) EMIT(cg, "ldrb w0, [x0]", "movzbl (%rax), %eax");
+            else EMIT(cg, "ldrsb x0, [x0]", "movsbq (%rax), %rax");
+            break;
+        case 2:
+            if (zero) EMIT(cg, "ldrh w0, [x0]", "movzwl (%rax), %eax");
+            else EMIT(cg, "ldrsh x0, [x0]", "movswq (%rax), %rax");
+            break;
+        case 4:
+            if (zero) EMIT(cg, "ldr w0, [x0]", "movl (%rax), %eax");
+            else EMIT(cg, "ldrsw x0, [x0]", "movslq (%rax), %rax");
+            break;
         default: EMIT(cg, "ldr x0, [x0]", "movq (%rax), %rax"); break;
     }
 }
@@ -277,17 +328,29 @@ static void emit_load(CodeGenerator *cg, CType type) {
 static void emit_store(CodeGenerator *cg, CType type) {
     switch (scalar_size(type)) {
         case 1: EMIT(cg, "strb w0, [x1]", "movb %al, (%rcx)"); break;
+        case 2: EMIT(cg, "strh w0, [x1]", "movw %ax, (%rcx)"); break;
         case 4: EMIT(cg, "str w0, [x1]", "movl %eax, (%rcx)"); break;
         default: EMIT(cg, "str x0, [x1]", "movq %rax, (%rcx)"); break;
     }
 }
 
-/** Truncates x0 / rax to the type and sign-extends it back to 64 bits. */
+/** Truncates x0 / rax to the type and extends it back to 64 bits. */
 static void emit_narrow(CodeGenerator *cg, CType type) {
     if (is_void(type)) return;
+    bool zero = is_unsigned(cg, type);
     switch (scalar_size(type)) {
-        case 1: EMIT(cg, "sxtb x0, w0", "movsbq %al, %rax"); break;
-        case 4: EMIT(cg, "sxtw x0, w0", "movslq %eax, %rax"); break;
+        case 1:
+            if (zero) EMIT(cg, "uxtb w0, w0", "movzbl %al, %eax");
+            else EMIT(cg, "sxtb x0, w0", "movsbq %al, %rax");
+            break;
+        case 2:
+            if (zero) EMIT(cg, "uxth w0, w0", "movzwl %ax, %eax");
+            else EMIT(cg, "sxth x0, w0", "movswq %ax, %rax");
+            break;
+        case 4:
+            if (zero) EMIT(cg, "mov w0, w0", "movl %eax, %eax");
+            else EMIT(cg, "sxtw x0, w0", "movslq %eax, %rax");
+            break;
         default: break;
     }
 }
@@ -295,7 +358,7 @@ static void emit_narrow(CodeGenerator *cg, CType type) {
 /** Multiplies x0 / rax by an element size. */
 static void emit_scale(CodeGenerator *cg, int size) {
     if (size == 1) return;
-    int shift = size == 4 ? 2 : 3;
+    int shift = size_shift(size);
     codegen_emit(cg, IS_ARM(cg) ? "    lsl x0, x0, #%d" : "    shlq $%d, %%rax", shift);
 }
 
@@ -381,18 +444,28 @@ static CType gen_address(CodeGenerator *cg, ASTNode *node) {
 static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType left, CType right) {
     const CType int_type = make_type(TYPE_INT, 0);
     bool left_ptr = is_pointer(left), right_ptr = is_pointer(right);
-    CType result = (left.base == TYPE_LONG || right.base == TYPE_LONG)
-                       ? make_type(TYPE_LONG, 0) : int_type;
+    CType result = int_type;
+    bool is_shift = op == TOKEN_LEFT_SHIFT || op == TOKEN_RIGHT_SHIFT;
+    if (!left_ptr && !right_ptr) {
+        // The result of a shift has the type of its left operand.
+        result.base = is_shift ? promote(left.base) : common_type(left.base, right.base);
+        if (result.base == TYPE_UNSIGNED_INT && !is_shift) {
+            // A negative int becomes a large unsigned one.
+            if (!is_unsigned(cg, left)) EMIT(cg, "mov w1, w1", "movl %ecx, %ecx");
+            if (!is_unsigned(cg, right)) emit_narrow(cg, result);
+        }
+    }
+    bool compare_unsigned = left_ptr || right_ptr || is_unsigned(cg, result);
 
     const char *arm_cond = NULL, *x86_cond = NULL;
     switch (op) {
         // Pointers are addresses, so they compare unsigned.
         case TOKEN_EQUAL:         arm_cond = "eq"; x86_cond = "e"; break;
         case TOKEN_NOT_EQUAL:     arm_cond = "ne"; x86_cond = "ne"; break;
-        case TOKEN_LESS:          arm_cond = left_ptr ? "lo" : "lt"; x86_cond = left_ptr ? "b" : "l"; break;
-        case TOKEN_LESS_EQUAL:    arm_cond = left_ptr ? "ls" : "le"; x86_cond = left_ptr ? "be" : "le"; break;
-        case TOKEN_GREATER:       arm_cond = left_ptr ? "hi" : "gt"; x86_cond = left_ptr ? "a" : "g"; break;
-        case TOKEN_GREATER_EQUAL: arm_cond = left_ptr ? "hs" : "ge"; x86_cond = left_ptr ? "ae" : "ge"; break;
+        case TOKEN_LESS:          arm_cond = compare_unsigned ? "lo" : "lt"; x86_cond = compare_unsigned ? "b" : "l"; break;
+        case TOKEN_LESS_EQUAL:    arm_cond = compare_unsigned ? "ls" : "le"; x86_cond = compare_unsigned ? "be" : "le"; break;
+        case TOKEN_GREATER:       arm_cond = compare_unsigned ? "hi" : "gt"; x86_cond = compare_unsigned ? "a" : "g"; break;
+        case TOKEN_GREATER_EQUAL: arm_cond = compare_unsigned ? "hs" : "ge"; x86_cond = compare_unsigned ? "ae" : "ge"; break;
         default: break;
     }
     if (arm_cond) {
@@ -415,7 +488,7 @@ static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType 
             if (!IS_ARM(cg)) codegen_emit(cg, "    movq %%rcx, %%rax");
             if (size > 1) {
                 codegen_emit(cg, IS_ARM(cg) ? "    asr x0, x0, #%d" : "    sarq $%d, %%rax",
-                             size == 4 ? 2 : 3);
+                             size_shift(size));
             }
             return make_type(TYPE_LONG, 0);
         }
@@ -431,7 +504,7 @@ static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType 
         }
         if (op == TOKEN_PLUS && right_ptr && !left_ptr) {
             int size = pointee_size(right);
-            int shift = size == 1 ? 0 : size == 4 ? 2 : 3;
+            int shift = size_shift(size);
             if (IS_ARM(cg)) {
                 codegen_emit(cg, "    add x0, x0, x1, lsl #%d", shift);
             } else {
@@ -443,8 +516,10 @@ static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType 
         return int_type;
     }
 
-    // Both operands are sign-extended, so 64-bit arithmetic followed by a
-    // truncation gives the correct result for int as well as long.
+    // Both operands are extended to 64 bits, so 64-bit arithmetic followed by
+    // a truncation gives the correct result for the 32-bit types as well. Only
+    // unsigned long needs its own division and right shift.
+    bool is_ulong = result.base == TYPE_UNSIGNED_LONG;
     switch (op) {
         case TOKEN_PLUS:
             EMIT(cg, "add x0, x1, x0", "addq %rcx, %rax");
@@ -459,12 +534,12 @@ static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType 
         case TOKEN_DIVIDE:
         case TOKEN_MODULO:
             if (IS_ARM(cg)) {
-                codegen_emit(cg, "    sdiv x2, x1, x0");
+                codegen_emit(cg, is_ulong ? "    udiv x2, x1, x0" : "    sdiv x2, x1, x0");
                 codegen_emit(cg, op == TOKEN_DIVIDE ? "    mov x0, x2" : "    msub x0, x2, x0, x1");
             } else {
                 codegen_emit(cg, "    xchgq %%rax, %%rcx");
-                codegen_emit(cg, "    cqto");
-                codegen_emit(cg, "    idivq %%rcx");
+                codegen_emit(cg, is_ulong ? "    xorl %%edx, %%edx" : "    cqto");
+                codegen_emit(cg, is_ulong ? "    divq %%rcx" : "    idivq %%rcx");
                 if (op == TOKEN_MODULO) codegen_emit(cg, "    movq %%rdx, %%rax");
             }
             break;
@@ -479,13 +554,13 @@ static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType 
             break;
         case TOKEN_LEFT_SHIFT:
         case TOKEN_RIGHT_SHIFT:
-            // The result of a shift has the type of its left operand.
-            result = make_type(left.base == TYPE_LONG ? TYPE_LONG : TYPE_INT, 0);
             if (IS_ARM(cg)) {
-                codegen_emit(cg, op == TOKEN_LEFT_SHIFT ? "    lsl x0, x1, x0" : "    asr x0, x1, x0");
+                codegen_emit(cg, op == TOKEN_LEFT_SHIFT ? "    lsl x0, x1, x0" :
+                             is_ulong ? "    lsr x0, x1, x0" : "    asr x0, x1, x0");
             } else {
                 codegen_emit(cg, "    xchgq %%rax, %%rcx");
-                codegen_emit(cg, op == TOKEN_LEFT_SHIFT ? "    shlq %%cl, %%rax" : "    sarq %%cl, %%rax");
+                codegen_emit(cg, op == TOKEN_LEFT_SHIFT ? "    shlq %%cl, %%rax" :
+                             is_ulong ? "    shrq %%cl, %%rax" : "    sarq %%cl, %%rax");
             }
             break;
         default:
@@ -629,6 +704,10 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
         int params = func->data.function_decl.parameter_count;
         variadic = func->is_variadic;
         result = make_type(func->data.function_decl.return_type, func->pointer_depth);
+        if (!is_supported(result)) {
+            fail(node, "The return type of '%s' is not supported", name);
+            return make_type(TYPE_INT, 0);
+        }
         // f() declares no parameter information in C, so only check when there is some.
         if (count < params || (count > params && params > 0 && !variadic)) {
             fail(node, "'%s' takes %d argument%s, not %d", name, params, params == 1 ? "" : "s", count);
@@ -646,7 +725,7 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
             }
         }
         if (type == TYPE_POINTER) result = make_type(TYPE_VOID, 1);
-        else if (type == TYPE_LONG_LONG || type == TYPE_UNSIGNED_LONG) result = make_type(TYPE_LONG, 0);
+        else if (type == TYPE_LONG_LONG) result = make_type(TYPE_LONG, 0);
         else result = make_type(type, 0);
         if (!is_supported(result)) {
             fail(node, "'%s' returns a floating-point value, which is not supported", name);
@@ -662,6 +741,9 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
         types[i] = gen_value(cg, args[i]);
         if (func && i < func->data.function_decl.parameter_count) {
             CType want = param_type(func->data.function_decl.parameters[i]);
+            if (!is_supported(want)) {
+                fail(node, "The type of parameter %d of '%s' is not supported", i + 1, name);
+            }
             check_assignable(args[i], want, types[i], args[i]);
             emit_narrow(cg, want);
             types[i] = want;
@@ -687,7 +769,7 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
         if (IS_ARM(cg) && IS_MACOS(cg) && i < named) size = scalar_size(types[i]);
         if (IS_ARM(cg)) {
             codegen_emit(cg, "    ldr x9, [sp, #%d]", TEMP_OFFSET(i));
-            codegen_emit(cg, "    %s %s9, [sp, #%d]", size == 1 ? "strb" : "str",
+            codegen_emit(cg, "    %s %s9, [sp, #%d]", size == 1 ? "strb" : size == 2 ? "strh" : "str",
                          size == 8 ? "x" : "w", offsets[i]);
         } else {
             codegen_emit(cg, "    movq %d(%%rsp), %%rax", TEMP_OFFSET(i));
@@ -721,7 +803,7 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
     switch (node->type) {
         case AST_NUMBER_LITERAL:
             emit_const(cg, node->data.number.value);
-            return int_type;
+            return make_type(node->data.number.type, 0);
 
         case AST_STRING_LITERAL: {
             char name[32];
@@ -787,7 +869,7 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
             if (op == TOKEN_MINUS) EMIT(cg, "neg x0, x0", "negq %rax");
             else if (op == TOKEN_BITWISE_NOT) EMIT(cg, "mvn x0, x0", "notq %rax");
             else fail(node, "Unsupported operator %s", token_type_to_string(op));
-            type = type.base == TYPE_LONG ? type : int_type;
+            type = make_type(promote(type.base), 0);
             emit_narrow(cg, type);
             return type;
         }
@@ -814,7 +896,10 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
             if (is_pointer(a)) return a;
             if (is_pointer(b)) return b;
             if (is_void(a) || is_void(b)) return make_type(TYPE_VOID, 0);
-            return a.base == TYPE_LONG || b.base == TYPE_LONG ? make_type(TYPE_LONG, 0) : int_type;
+            // Neither branch knew the other's type, so convert the result here.
+            a = make_type(common_type(a.base, b.base), 0);
+            emit_narrow(cg, a);
+            return a;
         }
 
         default:
@@ -835,7 +920,7 @@ static bool declared_type(ASTNode *node, CType *type) {
     *type = make_type(node->data.var_decl.var_type, node->pointer_depth);
 
     if (node->data.var_decl.type_node || !is_supported(*type)) {
-        fail(node, "The type of '%s' is not supported (use int, char, long or pointers to them)", name);
+        fail(node, "The type of '%s' is not supported (use integers, or pointers to them)", name);
         return false;
     }
     if (is_void(*type)) {
@@ -853,7 +938,7 @@ static bool declared_type(ASTNode *node, CType *type) {
     int length = 0;
     if (init && init->type == AST_ARRAY_LITERAL) {
         length = init->data.array_literal.element_count;
-    } else if (init && init->type == AST_STRING_LITERAL && type->base == TYPE_CHAR && !type->ptr) {
+    } else if (init && init->type == AST_STRING_LITERAL && is_char(*type)) {
         char *bytes = strdup(init->data.string.value);
         length = codegen_decode_string(init->data.string.value, bytes) + 1;
         free(bytes);
@@ -1149,12 +1234,13 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
             int size = scalar_size(type);
             if (IS_ARM(cg)) {
                 codegen_emit(cg, "    sub x9, x29, #%d", offset);
-                codegen_emit(cg, "    %s %s%d, [x9]", size == 1 ? "strb" : "str", size == 8 ? "x" : "w", i);
+                codegen_emit(cg, "    %s %s%d, [x9]", size == 1 ? "strb" : size == 2 ? "strh" : "str", size == 8 ? "x" : "w", i);
             } else {
                 static const char *regs32[] = {"%edi", "%esi", "%edx", "%ecx", "%r8d", "%r9d"};
+                static const char *regs16[] = {"%di", "%si", "%dx", "%cx", "%r8w", "%r9w"};
                 static const char *regs8[] = {"%dil", "%sil", "%dl", "%cl", "%r8b", "%r9b"};
-                codegen_emit(cg, "    %s %s, -%d(%%rbp)", size == 1 ? "movb" : size == 4 ? "movl" : "movq",
-                             size == 1 ? regs8[i] : size == 4 ? regs32[i] : x86_regs[i], offset);
+                codegen_emit(cg, "    %s %s, -%d(%%rbp)", size == 1 ? "movb" : size == 2 ? "movw" : size == 4 ? "movl" : "movq",
+                             size == 1 ? regs8[i] : size == 2 ? regs16[i] : size == 4 ? regs32[i] : x86_regs[i], offset);
             }
         } else {
             // The caller's stack arguments start above the saved fp and return address.
@@ -1216,41 +1302,79 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
 // Data
 // ---------------------------------------------------------------------------
 
+/** Converts a constant to an integer type. */
+static long convert_const(CodeGenerator *cg, long value, DataType type) {
+    int shift = 64 - 8 * data_type_size(type);
+    uint64_t bits = (uint64_t)value << shift;
+    return is_unsigned(cg, make_type(type, 0)) ? (long)(bits >> shift) : (long)((int64_t)bits >> shift);
+}
+
 /** Evaluates an integer constant expression for a global's initializer. */
-static bool const_value(ASTNode *node, long *value) {
-    long a, b;
+static bool const_value(CodeGenerator *cg, ASTNode *node, long *value, DataType *type) {
+    long a, b, result;
+    DataType left, right;
     if (!node) return false;
     if (node->type == AST_NUMBER_LITERAL) {
         *value = node->data.number.value;
+        *type = node->data.number.type;
         return true;
     }
-    if (node->type == AST_UNARY_OP && const_value(node->data.unary_expr.operand, &a)) {
+    if (node->type == AST_CAST_EXPR && !node->pointer_depth &&
+        data_type_size(node->data.cast_expr.target_type) &&
+        const_value(cg, node->data.cast_expr.operand, &a, &left)) {
+        *type = node->data.cast_expr.target_type;
+        *value = convert_const(cg, a, *type);
+        return true;
+    }
+    if (node->type == AST_UNARY_OP && const_value(cg, node->data.unary_expr.operand, &a, &left)) {
+        *type = promote(left);
         switch (node->data.unary_expr.operator) {
-            case TOKEN_MINUS:       *value = -a; return true;
-            case TOKEN_NOT:         *value = !a; return true;
-            case TOKEN_BITWISE_NOT: *value = ~a; return true;
+            case TOKEN_MINUS:       result = (long)(0 - (uint64_t)a); break;
+            case TOKEN_NOT:         result = !a; *type = TYPE_INT; break;
+            case TOKEN_BITWISE_NOT: result = ~a; break;
             default: return false;
         }
+        *value = convert_const(cg, result, *type);
+        return true;
     }
-    if (node->type == AST_BINARY_OP && const_value(node->data.binary_expr.left, &a) &&
-        const_value(node->data.binary_expr.right, &b)) {
-        switch (node->data.binary_expr.operator) {
-            case TOKEN_PLUS:        *value = (int)(a + b); return true;
-            case TOKEN_MINUS:       *value = (int)(a - b); return true;
-            case TOKEN_MULTIPLY:    *value = (int)(a * b); return true;
-            case TOKEN_DIVIDE:      if (!b) return false; *value = (int)(a / b); return true;
-            case TOKEN_MODULO:      if (!b) return false; *value = (int)(a % b); return true;
-            case TOKEN_AMPERSAND:   *value = a & b; return true;
-            case TOKEN_PIPE:        *value = a | b; return true;
-            case TOKEN_BITWISE_XOR: *value = a ^ b; return true;
-            case TOKEN_LEFT_SHIFT:
-                if (b < 0 || b > 31) return false;
-                *value = (int)((unsigned)a << b);
-                return true;
-            default: return false;
-        }
+    if (node->type != AST_BINARY_OP ||
+        !const_value(cg, node->data.binary_expr.left, &a, &left) ||
+        !const_value(cg, node->data.binary_expr.right, &b, &right)) {
+        return false;
     }
-    return false;
+
+    TokenType op = node->data.binary_expr.operator;
+    if (op == TOKEN_LEFT_SHIFT || op == TOKEN_RIGHT_SHIFT) {
+        *type = promote(left);
+        if (b < 0 || b >= 8 * data_type_size(*type)) return false;
+        if (op == TOKEN_LEFT_SHIFT) result = (long)((uint64_t)a << b);
+        else result = *type == TYPE_UNSIGNED_LONG ? (long)((uint64_t)a >> b) : a >> b;
+        *value = convert_const(cg, result, *type);
+        return true;
+    }
+
+    *type = common_type(left, right);
+    a = convert_const(cg, a, *type);
+    b = convert_const(cg, b, *type);
+    uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
+    switch (op) {
+        case TOKEN_PLUS:        result = (long)(ua + ub); break;
+        case TOKEN_MINUS:       result = (long)(ua - ub); break;
+        case TOKEN_MULTIPLY:    result = (long)(ua * ub); break;
+        case TOKEN_AMPERSAND:   result = a & b; break;
+        case TOKEN_PIPE:        result = a | b; break;
+        case TOKEN_BITWISE_XOR: result = a ^ b; break;
+        case TOKEN_DIVIDE:
+        case TOKEN_MODULO:
+            if (!b) return false;
+            if (*type == TYPE_UNSIGNED_LONG) result = (long)(op == TOKEN_DIVIDE ? ua / ub : ua % ub);
+            else if (b == -1) result = op == TOKEN_DIVIDE ? (long)(0 - ua) : 0;    // LONG_MIN / -1 traps
+            else result = op == TOKEN_DIVIDE ? a / b : a % b;
+            break;
+        default: return false;
+    }
+    *value = convert_const(cg, result, *type);
+    return true;
 }
 
 static void emit_bytes(CodeGenerator *cg, const char *bytes, int count) {
@@ -1262,14 +1386,15 @@ static void emit_bytes(CodeGenerator *cg, const char *bytes, int count) {
 static void emit_global_value(CodeGenerator *cg, ASTNode *node, CType type, ASTNode *init) {
     HostState *hs = cg->host;
     long value;
-    if (init->type == AST_STRING_LITERAL && type.ptr == 1 && type.base == TYPE_CHAR) {
+    DataType value_type;
+    if (init->type == AST_STRING_LITERAL && type.ptr == 1 && data_type_size(type.base) == 1) {
         hs->strings = grow(hs->strings, hs->string_count, &hs->string_cap, sizeof(char *));
         hs->strings[hs->string_count] = strdup(init->data.string.value);
         codegen_emit(cg, "    .quad %sstr%d", label_prefix(cg), hs->string_count++);
-    } else if (const_value(init, &value) && (!type.ptr || value == 0)) {
-        int size = scalar_size(type);
-        codegen_emit(cg, "    %s %ld", size == 1 ? ".byte" : size == 4 ? ".long" : ".quad",
-                     size == 1 ? (long)(unsigned char)value : value);
+    } else if (const_value(cg, init, &value, &value_type) && (!type.ptr || value == 0)) {
+        static const char *directives[] = {".byte", ".short", ".long", ".quad"};
+        if (!type.ptr) value = convert_const(cg, value, type.base);
+        codegen_emit(cg, "    %s %ld", directives[size_shift(scalar_size(type))], value);
     } else {
         fail(node, "The initializer of global '%s' is not a constant kcc can evaluate",
              node->data.var_decl.name);

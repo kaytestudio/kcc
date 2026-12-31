@@ -32,6 +32,9 @@ static const struct {
     {"union", TOKEN_UNION},
     {"enum", TOKEN_ENUM},
     {"long", TOKEN_LONG},
+    {"short", TOKEN_SHORT},
+    {"signed", TOKEN_SIGNED},
+    {"unsigned", TOKEN_UNSIGNED},
     {"sizeof", TOKEN_SIZEOF},
     {"const", TOKEN_CONST},
     {"volatile", TOKEN_VOLATILE},
@@ -209,7 +212,7 @@ static Token read_char(Lexer *lexer) {
     if (current_char(lexer) == '\'' && codegen_decode_string(text, decoded) == 1) {
         advance(lexer); // skip closing quote
         token.type = TOKEN_CHAR;
-        token.literal.int_value = decoded[0];
+        token.literal.int_value = lexer->char_unsigned ? (unsigned char)decoded[0] : (signed char)decoded[0];
     }
     return token;
 }
@@ -218,6 +221,8 @@ static const struct {
     const char *text;
     TokenType type;
 } operators[] = {
+    // Longer ones first: "<<=" starts with "<<"
+    {"<<=", TOKEN_LEFT_SHIFT_ASSIGN}, {">>=", TOKEN_RIGHT_SHIFT_ASSIGN},
     {"==", TOKEN_EQUAL},         {"!=", TOKEN_NOT_EQUAL},
     {"<=", TOKEN_LESS_EQUAL},    {">=", TOKEN_GREATER_EQUAL},
     {"&&", TOKEN_AND},           {"||", TOKEN_OR},
@@ -225,7 +230,9 @@ static const struct {
     {"++", TOKEN_INCREMENT},     {"--", TOKEN_DECREMENT},
     {"+=", TOKEN_PLUS_ASSIGN},   {"-=", TOKEN_MINUS_ASSIGN},
     {"*=", TOKEN_MULTIPLY_ASSIGN}, {"/=", TOKEN_DIVIDE_ASSIGN},
-    {"%=", TOKEN_MODULO_ASSIGN}, {"->", TOKEN_ARROW},
+    {"%=", TOKEN_MODULO_ASSIGN}, {"&=", TOKEN_AND_ASSIGN},
+    {"|=", TOKEN_OR_ASSIGN},     {"^=", TOKEN_XOR_ASSIGN},
+    {"->", TOKEN_ARROW},
 };
 
 Token lexer_next_token(Lexer *lexer) {
@@ -331,11 +338,11 @@ Token lexer_next_token(Lexer *lexer) {
             return read_char(lexer);
         }
 
-        // Two-character operators
+        // Operators of two or three characters
         for (size_t i = 0; i < sizeof(operators) / sizeof(operators[0]); i++) {
-            if (c == operators[i].text[0] && peek_char(lexer) == operators[i].text[1]) {
-                advance(lexer);
-                advance(lexer);
+            size_t length = strlen(operators[i].text);
+            if (strncmp(lexer->input + lexer->pos, operators[i].text, length) == 0) {
+                while (length--) advance(lexer);
                 token.type = operators[i].type;
                 token.value = strdup(operators[i].text);
                 return token;
@@ -460,6 +467,11 @@ const char *token_type_to_string(TokenType type) {
         case TOKEN_MULTIPLY_ASSIGN: return "MULTIPLY_ASSIGN";
         case TOKEN_DIVIDE_ASSIGN: return "DIVIDE_ASSIGN";
         case TOKEN_MODULO_ASSIGN: return "MODULO_ASSIGN";
+        case TOKEN_AND_ASSIGN: return "AND_ASSIGN";
+        case TOKEN_OR_ASSIGN: return "OR_ASSIGN";
+        case TOKEN_XOR_ASSIGN: return "XOR_ASSIGN";
+        case TOKEN_LEFT_SHIFT_ASSIGN: return "LEFT_SHIFT_ASSIGN";
+        case TOKEN_RIGHT_SHIFT_ASSIGN: return "RIGHT_SHIFT_ASSIGN";
         case TOKEN_ARROW: return "ARROW";
         case TOKEN_CHAR: return "CHAR";
         case TOKEN_STATIC: return "static";

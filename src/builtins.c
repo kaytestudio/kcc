@@ -29,8 +29,8 @@ static const BuiltinFunction builtin_functions[] = {
     {"fopen", TYPE_POINTER, 2, false, true},
     {"fclose", TYPE_INT, 1, false, false},
     {"fflush", TYPE_INT, 1, false, false},
-    {"fread", TYPE_INT, 4, false, false},
-    {"fwrite", TYPE_INT, 4, false, false},
+    {"fread", TYPE_UNSIGNED_LONG, 4, false, false},
+    {"fwrite", TYPE_UNSIGNED_LONG, 4, false, false},
     {"fseek", TYPE_INT, 3, false, false},
     {"ftell", TYPE_LONG, 1, false, false},
     {"rewind", TYPE_VOID, 1, false, false},
@@ -60,7 +60,7 @@ static const BuiltinFunction builtin_functions[] = {
     {"system", TYPE_INT, 1, false, false},
     
     // string.h
-    {"strlen", TYPE_INT, 1, false, false},
+    {"strlen", TYPE_UNSIGNED_LONG, 1, false, false},
     {"strcpy", TYPE_POINTER, 2, false, true},
     {"strncpy", TYPE_POINTER, 3, false, true},
     {"strcat", TYPE_POINTER, 2, false, true},

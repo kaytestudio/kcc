@@ -217,7 +217,12 @@ typedef enum {
 
     TOKEN_MULTIPLY_ASSIGN, // *=
     TOKEN_DIVIDE_ASSIGN,   // /=
-    TOKEN_MODULO_ASSIGN    // %=
+    TOKEN_MODULO_ASSIGN,   // %=
+    TOKEN_AND_ASSIGN,      // &=
+    TOKEN_OR_ASSIGN,       // |=
+    TOKEN_XOR_ASSIGN,      // ^=
+    TOKEN_LEFT_SHIFT_ASSIGN,  // <<=
+    TOKEN_RIGHT_SHIFT_ASSIGN  // >>=
 
 } TokenType;
 
@@ -612,7 +617,8 @@ struct ASTNode {
         } identifier;
 
         struct {
-            int value;
+            long value;         // the bits, when the type is unsigned long
+            DataType type;      // int, unsigned int, long or unsigned long
         } number;
 
         struct {
@@ -811,6 +817,7 @@ typedef struct Lexer {
     size_t pos;
     size_t input_length;
     bool objc_mode;              // Enable Objective-C syntax
+    bool char_unsigned;          // Plain char is unsigned on the target
 } Lexer;
 
 /**
@@ -823,6 +830,11 @@ typedef struct Parser {
     bool has_error;
     char *error_message;
     bool objc_mode;              // Enable Objective-C parsing
+
+    struct TypeName *type_names; // typedef names, and variables that hide one
+    int type_name_count;
+    int type_name_capacity;
+    int type_scope_start;        // first entry of the current scope
 } Parser;
 
 /** CPU that kcc generates code for */
@@ -860,6 +872,7 @@ typedef struct CodeGenerator {
 // Utility function declarations
 const char* token_type_to_string(TokenType type);
 const char* data_type_to_string(DataType type);
+int data_type_size(DataType type);
 const char* ast_node_type_to_string(ASTNodeType type);
 const char* objc_method_type_to_string(ObjCMethodType type);
 DataType token_to_data_type(TokenType type);

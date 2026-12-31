@@ -81,6 +81,14 @@ for arch in arm64 x86_64; do
     fi
 done
 
+# Plain char is unsigned on arm64, except on Apple's systems
+echo 'int f(char *p) { return *p; }' >"$work/char.c"
+for pair in "arm64-linux ldrb" "arm64-macos ldrsb" "x86_64-linux movsbq"; do
+    set -- $pair
+    "$kcc" --target=$1 -S -o "$work/char" "$work/char.c" >/dev/null 2>&1 && grep -q "$2" "$work/char.s" ||
+        fail "sign of char ($1)"
+done
+
 for source in "$tests"/errors/*.c; do
     name=$(basename "$source")
     if "$kcc" -S -o "$work/error" "$source" >"$work/log" 2>&1; then fail "$name was accepted"; fi

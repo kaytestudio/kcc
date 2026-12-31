@@ -98,6 +98,7 @@ void preprocessor_set_target(Preprocessor *pp, KccTarget target) {
         preprocessor_define_macro(pp, "__linux__", "1");
     }
     preprocessor_define_macro(pp, "__LP64__", "1");
+    if (codegen_char_is_unsigned(target)) preprocessor_define_macro(pp, "__CHAR_UNSIGNED__", "1");
     for (int i = first; i < pp->macro_count; i++) pp->macros[i].is_predefined = true;
 }
 
