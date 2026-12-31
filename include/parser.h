@@ -20,7 +20,6 @@ DataType token_type_to_data_type(TokenType type);
 // Core parsing functions
 ASTNode *parser_parse_program(Parser *parser);
 ASTNode *parser_parse_declaration(Parser *parser);
-ASTNode *parser_parse_function(Parser *parser, DataType return_type, char *name);
 ASTNode *parser_parse_variable_declaration(Parser *parser, DataType var_type);
 
 // Helper functions for AST creation

@@ -27,7 +27,7 @@ typedef struct {
     DataType base;
     int ptr;
     int array;
-    RecordType *record;     // for TYPE_STRUCT and TYPE_UNION
+    RecordType *record;     // for structs and unions, arrays behind a pointer, and functions
     bool unaligned;         // may not be on its natural boundary, as in a packed struct
 } CType;
 
@@ -77,6 +77,7 @@ typedef struct HostState {
     struct { char *name; int label; bool defined; ASTNode *used_by; } *labels;
     int label_count, label_cap;
     const char *function_name;
+    RecordType *types;          // made while generating, as for &array
     FILE *static_data;      // the static locals, written as they are declared
     int static_count;
 } HostState;
@@ -153,7 +154,40 @@ static CType node_type(ASTNode *node, DataType base) {
     return type;
 }
 
-static bool is_record(CType type) { return type.record && type.ptr == 0 && !type.array; }
+static bool is_kind(CType type, RecordKind kind) {
+    return type.record && type.record->kind == kind && type.ptr == 0 && !type.array;
+}
+
+static bool is_record(CType type) { return is_kind(type, RECORD_STRUCT); }
+static bool is_function(CType type) { return is_kind(type, RECORD_FUNCTION); }
+
+static TypeSpec to_spec(CType type) {
+    return (TypeSpec){type.base, type.ptr, type.array, type.record};
+}
+
+static CType from_spec(TypeSpec spec) {
+    return (CType){spec.base, spec.depth, spec.array, spec.record, false};
+}
+
+/** Looks inside the type of an array that was behind a pointer or in another array. */
+static CType open_array(CType type) {
+    if (!is_kind(type, RECORD_ARRAY)) return type;
+    CType inner = from_spec(type.record->inner);
+    inner.unaligned = type.unaligned;
+    return inner;
+}
+
+/** What a pointer points at. */
+static CType pointed_type(CType type) {
+    type.ptr--;
+    return open_array(type);
+}
+
+/** What an array holds. */
+static CType element_type(CType type) {
+    type.array = 0;
+    return open_array(type);
+}
 
 static bool is_pointer(CType type) { return type.ptr > 0 && !type.array; }
 static bool is_void(CType type) { return type.base == TYPE_VOID && type.ptr == 0; }
@@ -199,7 +233,6 @@ static DataType common_type(DataType a, DataType b) {
 
 /** Size of one value (one element, for an array). */
 static int scalar_size(CType type) {
-    if (type.base == TYPE_FUNCTION_POINTER) return 8;
     if (type.ptr > 0) return 8;
     if (type.base == TYPE_VOID) return 1;   // GNU-style void* arithmetic
     if (type.record) return (int)type.record->size;
@@ -231,12 +264,14 @@ static int pointee_size(CType type) {
     return scalar_size(type);
 }
 
-/** An array used as a value becomes a pointer to its first element. */
 static void emit_narrow(CodeGenerator *cg, CType type);
 
+/** An array used as a value becomes a pointer to its first element, and a function one to itself. */
 static CType decay(CType type) {
     if (type.array) {
         type.array = 0;
+        type.ptr++;
+    } else if (is_function(type)) {
         type.ptr++;
     }
     return type;
@@ -597,7 +632,9 @@ static CType gen_value(CodeGenerator *cg, ASTNode *node) {
 static int step_size(ASTNode *node, CType pointer) {
     int size = pointee_size(pointer);
     if (size > 0) return size;
-    fail(node, "The type this points to is not complete");
+    pointer.ptr--;
+    fail(node, is_function(pointer) ? "A pointer to a function cannot be moved" :
+                                      "The type this points to is not complete");
     return 1;
 }
 
@@ -628,14 +665,13 @@ static CType field_type(RecordField *field) {
 
 static CType gen_compound_literal(CodeGenerator *cg, ASTNode *node);
 
-/** Puts the address of a global into x0 / rax, wherever it is defined. */
-static void emit_global_address(CodeGenerator *cg, Variable *var) {
-    const char *prefix = sym_prefix(cg), *name = var->name;
-    var->is_used = true;
+/** Puts the address of a global or a function into x0 / rax, wherever it is defined. */
+static void emit_address_of(CodeGenerator *cg, const char *name, bool is_here, bool is_weak) {
+    const char *prefix = sym_prefix(cg);
     // One from another file can be in a shared library, or missing if it is weak.
     // Then only the linker's table of addresses reaches it.
     bool bare = cg->target.platform == KCC_PLATFORM_NONE;
-    if (var->definition || (bare && !var->is_weak)) {
+    if (is_here || (bare && !is_weak)) {
         emit_symbol_address(cg, prefix, name);
     } else if (!IS_ARM(cg)) {
         codegen_emit(cg, "    movq %s%s@GOTPCREL(%%rip), %%rax", prefix, name);
@@ -646,6 +682,15 @@ static void emit_global_address(CodeGenerator *cg, Variable *var) {
         codegen_emit(cg, "    adrp x0, :got:%s%s", prefix, name);
         codegen_emit(cg, "    ldr x0, [x0, :got_lo12:%s%s]", prefix, name);
     }
+}
+
+static void emit_global_address(CodeGenerator *cg, Variable *var) {
+    var->is_used = true;
+    emit_address_of(cg, var->name, var->definition != NULL, var->is_weak);
+}
+
+static CType function_type(ASTNode *func) {
+    return (CType){TYPE_FUNCTION_POINTER, 0, 0, func->signature, false};
 }
 
 /** Puts the address of an lvalue into x0 / rax and returns the lvalue's type. */
@@ -672,12 +717,16 @@ static CType gen_address(CodeGenerator *cg, ASTNode *node) {
                 emit_global_address(cg, var);
                 return var->type;
             }
-            if (find_function(hs, name)) {
-                fail(node, "Using function '%s' as a value is not supported", name);
-            } else {
+            ASTNode *func = find_function(hs, name);
+            if (!func) {
                 fail(node, "Undeclared identifier '%s'", name);
+                return fallback;
             }
-            return fallback;
+            func->is_used = true;
+            // One that is only inline gets its code from another file
+            bool is_here = func->data.function_decl.body && (func->is_static || !func->is_inline);
+            emit_address_of(cg, name, is_here, func->is_weak);
+            return function_type(func);
         }
 
         case AST_ARRAY_ACCESS: {
@@ -692,7 +741,7 @@ static CType gen_address(CodeGenerator *cg, ASTNode *node) {
             emit_scale(cg, step_size(node, base));
             pop_second(cg);
             EMIT(cg, "add x0, x1, x0", "addq %rcx, %rax");
-            base.ptr--;
+            base = pointed_type(base);
             if (is_void(base)) fail(node, "Cannot index a void pointer");
             return base;
         }
@@ -703,7 +752,7 @@ static CType gen_address(CodeGenerator *cg, ASTNode *node) {
                 fail(node, "Only pointers can be dereferenced");
                 return fallback;
             }
-            type.ptr--;
+            type = pointed_type(type);
             if (is_void(type)) fail(node, "Cannot dereference a void pointer");
             return type;
         }
@@ -954,8 +1003,8 @@ static CType gen_assignment(CodeGenerator *cg, ASTNode *node) {
     TokenType op = node->data.assignment.op;
 
     CType type = gen_address(cg, target);
-    if (type.array) {
-        fail(node, "Cannot assign to an array");
+    if (type.array || is_function(type)) {
+        fail(node, "Cannot assign to %s", type.array ? "an array" : "a function");
         return decay(type);
     }
     if (!is_supported(type)) fail(node, "The type of this member is not supported");
@@ -1030,17 +1079,19 @@ static CType param_type(ASTNode *param) {
     return node_type(param, param->data.parameter.param_type);
 }
 
-/** True if a packed struct has a member that is not on its natural boundary. */
-static bool has_unaligned_member(RecordType *record, long base) {
-    for (int i = 0; i < record->field_count; i++) {
-        CType type = field_type(&record->fields[i]);
-        long offset = base + record->fields[i].offset;
-        int count = type.array > 0 ? type.array : 1;
-        type.array = 0;
-        for (int j = 0; j < count; j++, offset += scalar_size(type)) {
-            if (offset % type_align(type)) return true;
-            if (is_record(type) && has_unaligned_member(type.record, offset)) return true;
+/** True if a packed struct at this offset has a member that is not on its natural boundary. */
+static bool has_unaligned_member(CType type, long offset) {
+    if (type.array) {
+        CType element = element_type(type);
+        for (int i = 0; i < (type.array > 0 ? type.array : 1); i++) {
+            if (has_unaligned_member(element, offset + i * object_size(element))) return true;
         }
+        return false;
+    }
+    if (offset % type_align(type)) return true;
+    for (int i = 0; is_record(type) && i < type.record->field_count; i++) {
+        RecordField *field = &type.record->fields[i];
+        if (has_unaligned_member(field_type(field), offset + field->offset)) return true;
     }
     return false;
 }
@@ -1048,7 +1099,7 @@ static bool has_unaligned_member(RecordType *record, long base) {
 /** Structs that don't fit in two registers are returned through a pointer. */
 static bool is_returned_in_memory(CodeGenerator *cg, CType type) {
     return is_record(type) && (scalar_size(type) > 16 ||
-                               (!IS_ARM(cg) && has_unaligned_member(type.record, 0)));
+                               (!IS_ARM(cg) && has_unaligned_member(type, 0)));
 }
 
 /** Where the calling convention puts an argument. */
@@ -1098,6 +1149,22 @@ static int place_arguments(CodeGenerator *cg, ASTNode *node, CType *types, int c
     return (cursor + 7) & ~7;
 }
 
+/** Reverses the bytes of a number: __builtin_bswap16, 32 and 64. */
+static CType gen_byte_swap(CodeGenerator *cg, ASTNode *node, int bits) {
+    CType type = make_type(bits == 16 ? TYPE_UNSIGNED_SHORT : bits == 32 ? TYPE_UNSIGNED_INT : TYPE_UNSIGNED_LONG, 0);
+    if (node->data.call_expr.argument_count != 1) {
+        fail(node, "'%s' takes 1 argument", node->data.call_expr.function_name);
+        return type;
+    }
+    ASTNode *value = node->data.call_expr.arguments[0];
+    check_assignable(node, type, gen_value(cg, value), value);
+    emit_narrow(cg, type);
+    if (bits == 16) EMIT(cg, "rev16 w0, w0", "rolw $8, %ax");
+    else if (bits == 32) EMIT(cg, "rev w0, w0", "bswapl %eax");
+    else EMIT(cg, "rev x0, x0", "bswapq %rax");
+    return type;
+}
+
 static CType gen_call(CodeGenerator *cg, ASTNode *node) {
     static const char *x86_regs[] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
     HostState *hs = cg->host;
@@ -1106,24 +1173,59 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
     ASTNode **args = node->data.call_expr.arguments;
     CType result = make_type(TYPE_INT, 0);
 
+    // A variable or an expression that points to the function
+    ASTNode variable = {0};
+    ASTNode *callee = node->data.call_expr.callee;
+    if (!callee && (find_variable(hs->locals, hs->local_count, name) ||
+                    find_variable(hs->globals, hs->global_count, name))) {
+        variable.type = AST_IDENTIFIER;
+        variable.line = node->line;
+        variable.column = node->column;
+        variable.data.identifier.name = node->data.call_expr.function_name;
+        callee = &variable;
+    }
+    if (callee && !*name) name = "function pointer";
+
     if (count > MAX_CALL_ARGS) {
         fail(node, "Too many arguments in call to '%s'", name);
         return result;
     }
-    if (find_variable(hs->locals, hs->local_count, name) ||
-        find_variable(hs->globals, hs->global_count, name)) {
-        fail(node, "'%s' is a variable; calls through pointers are not supported", name);
-        return result;
-    }
 
-    ASTNode *func = find_function(hs, name);
+    RecordType *signature = NULL;
+    if (callee) {
+        CType type = gen_value(cg, callee);
+        if (is_pointer(type)) type.ptr--;
+        if (!is_function(type)) {
+            fail(node, "This is not a function or a pointer to one, so it cannot be called");
+            return result;
+        }
+        signature = type.record;
+        push(cg);
+    }
+    ASTNode *func = callee ? NULL : find_function(hs, name);
+    if (!func && !callee) {
+        int bits;
+        char rest;
+        if (sscanf(name, "__builtin_bswap%d%c", &bits, &rest) == 1 && (bits == 16 || bits == 32 || bits == 64)) {
+            return gen_byte_swap(cg, node, bits);
+        }
+        // These are part of a compiler, so no library has them
+        if (strncmp(name, "__builtin_", 10) == 0 || strncmp(name, "__atomic_", 9) == 0 ||
+            strncmp(name, "__sync_", 7) == 0) {
+            fail(node, "'%s' is not supported", name);
+            return result;
+        }
+    }
+    if (func) {
+        func->is_used = true;
+        signature = func->signature;
+    }
     int named = count;          // arguments that are not part of "..."
     bool variadic = false;
-    if (func) {
-        int params = func->data.function_decl.parameter_count;
-        variadic = func->is_variadic;
-        func->is_used = true;
-        result = node_type(func, func->data.function_decl.return_type);
+    if (signature) {
+        int params = signature->param_count;
+        variadic = signature->is_variadic;
+        result = from_spec(signature->inner);
         if (!is_supported(result) || (is_record(result) && !result.record->complete)) {
             fail(node, "The return type of '%s' is not supported", name);
             return make_type(TYPE_INT, 0);
@@ -1159,8 +1261,8 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
     CType types[MAX_CALL_ARGS];
     for (int i = 0; i < count; i++) {
         types[i] = gen_object(cg, args[i]);
-        if (func && i < func->data.function_decl.parameter_count) {
-            CType want = param_type(func->data.function_decl.parameters[i]);
+        if (signature && i < signature->param_count) {
+            CType want = from_spec(signature->params[i]);
             if (!is_supported(want)) {
                 fail(node, "The type of parameter %d of '%s' is not supported", i + 1, name);
             }
@@ -1241,13 +1343,18 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
     if (in_memory) emit_local_address_in(cg, result_slot, 8, "%rdi");
 #undef TEMP_OFFSET
 
-    if (IS_ARM(cg)) {
+    if (callee) {
+        // Its address was kept below the temporaries
+        codegen_emit(cg, IS_ARM(cg) ? "    ldr x16, [sp, #%d]" : "    movq %d(%%rsp), %%r11", area + 16 * count);
+        if (!IS_ARM(cg)) codegen_emit(cg, "    xorl %%eax, %%eax");
+        EMIT(cg, "blr x16", "callq *%r11");
+    } else if (IS_ARM(cg)) {
         codegen_emit(cg, "    bl %s%s", sym_prefix(cg), name);
     } else {
         codegen_emit(cg, "    xorl %%eax, %%eax");  // no vector registers used, for variadics
         codegen_emit(cg, "    callq %s%s%s", sym_prefix(cg), name, IS_MACOS(cg) ? "" : "@PLT");
     }
-    emit_reserve_stack(cg, -(area + 16 * count));
+    emit_reserve_stack(cg, -(area + 16 * (count + (callee != NULL))));
 
     if (is_record(result)) {
         if (!in_memory) {
@@ -1520,9 +1627,8 @@ static void init_object(CodeGenerator *cg, InitList *out, CType type, ASTNode *l
 static int init_members(CodeGenerator *cg, InitList *out, CType type, ASTNode *list, int *at,
                         long offset, bool braces) {
     int count = list->data.array_literal.element_count, index = 0, needed = 0;
-    CType element = type;
-    element.array = 0;
-    if (type.array ? !scalar_size(element) : !type.record->complete) {
+    CType element = type.array ? element_type(type) : type;
+    if (type.array ? !object_size(element) : !type.record->complete) {
         fail(list, "The type being initialized is not complete");
         return 1;
     }
@@ -1562,7 +1668,7 @@ static int init_members(CodeGenerator *cg, InitList *out, CType type, ASTNode *l
         CType target = element;
         long position = offset;
         if (type.array) {
-            position += (long)index * scalar_size(element);
+            position += index * object_size(element);
         } else {
             target = field_type(&type.record->fields[index]);
             position += type.record->fields[index].offset;
@@ -1691,6 +1797,20 @@ static CType gen_compound_literal(CodeGenerator *cg, ASTNode *node) {
     return type;
 }
 
+/** The type of a pointer to an object. */
+static CType address_type(CodeGenerator *cg, CType type) {
+    CType result = from_spec(type_pointer_to(&cg->host->types, to_spec(type)));
+    result.unaligned = type.unaligned;
+    return result;
+}
+
+/** True for 0 and (void *)0, which fit any pointer. */
+static bool is_null(ASTNode *node) {
+    while (node && node->type == AST_CAST_EXPR && node->pointer_depth == 1 &&
+           node->data.cast_expr.target_type == TYPE_VOID) node = node->data.cast_expr.operand;
+    return node && node->type == AST_NUMBER_LITERAL && node->data.number.value == 0;
+}
+
 static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
     HostState *hs = cg->host;
     const CType int_type = make_type(TYPE_INT, 0);
@@ -1716,7 +1836,7 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
         case AST_COMPOUND_LITERAL:
         case AST_POINTER_DEREFERENCE: {
             CType type = gen_address(cg, node);
-            if (type.array) return decay(type);
+            if (type.array || is_function(type)) return decay(type);
             if (is_record(type)) return type;
             if (!is_supported(type)) {
                 fail(node, "The type of this member is not supported");
@@ -1728,12 +1848,7 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
 
         case AST_ADDRESS_OF: {
             CType type = gen_address(cg, node->data.address_of.operand);
-            if (type.array) {
-                fail(node, "Taking the address of a whole array is not supported; use &array[0]");
-                return decay(type);
-            }
-            type.ptr++;
-            return type;
+            return address_type(cg, type);
         }
 
         case AST_CAST_EXPR: {
@@ -1809,6 +1924,7 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
                 a.unaligned |= b.unaligned;
                 return a;
             }
+            if (is_pointer(a) && is_pointer(b) && is_null(node->data.if_stmt.then_stmt)) return b;
             if (is_pointer(a)) return a;
             if (is_pointer(b)) return b;
             if (is_void(a) || is_void(b)) return make_type(TYPE_VOID, 0);
@@ -2131,9 +2247,7 @@ static void declare_global(CodeGenerator *cg, ASTNode *node) {
         var->name = strdup(name);
         var->type = type;
         var->is_static = node->is_static;
-    } else if (var->type.base != type.base || var->type.ptr != type.ptr || var->type.record != type.record ||
-               !var->type.array != !type.array ||
-               (var->type.array > 0 && type.array > 0 && var->type.array != type.array)) {
+    } else if (!type_spec_same(to_spec(var->type), to_spec(type))) {
         fail(node, "Global '%s' is declared twice, with different types", name);
         return;
     } else if (has_value && var->definition && var->definition->data.var_decl.initializer) {
@@ -2527,6 +2641,14 @@ static bool const_lvalue(CodeGenerator *cg, ASTNode *node, const char **symbol, 
     if (node->type == AST_IDENTIFIER) {
         Variable *var = find_variable(hs->locals, hs->local_count, node->data.identifier.name);
         if (var && !var->static_index) return false;
+        ASTNode *func = var ? NULL : find_function(hs, node->data.identifier.name);
+        if (func) {
+            func->is_used = true;
+            *symbol = func->data.function_decl.name;
+            *offset = 0;
+            *type = function_type(func);
+            return true;
+        }
         var = var ? &hs->globals[var->static_index - 1] :
                     find_variable(hs->globals, hs->global_count, node->data.identifier.name);
         if (!var) return false;
@@ -2548,8 +2670,8 @@ static bool const_lvalue(CodeGenerator *cg, ASTNode *node, const char **symbol, 
         const_lvalue(cg, node->data.array_access.array_expr, symbol, offset, type) && type->array &&
         const_value(cg, codegen_char_is_unsigned(cg->target), node->data.array_access.index_expr,
                     &index, &index_type)) {
-        type->array = 0;
-        *offset += index * scalar_size(*type);
+        *type = element_type(*type);
+        *offset += index * object_size(*type);
         return true;
     }
     return false;
@@ -2558,8 +2680,8 @@ static bool const_lvalue(CodeGenerator *cg, ASTNode *node, const char **symbol, 
 /** Evaluates a pointer to a global, such as &table[2] or the name of an array. */
 static bool const_address(CodeGenerator *cg, ASTNode *node, const char **symbol, long *offset, CType *type) {
     if (node->type == AST_ADDRESS_OF) {
-        if (!const_lvalue(cg, node->data.address_of.operand, symbol, offset, type) || type->array) return false;
-        type->ptr++;
+        if (!const_lvalue(cg, node->data.address_of.operand, symbol, offset, type)) return false;
+        *type = address_type(cg, *type);
         return true;
     }
     if (node->type == AST_CAST_EXPR && node->pointer_depth) {
@@ -2573,12 +2695,12 @@ static bool const_address(CodeGenerator *cg, ASTNode *node, const char **symbol,
         (node->data.binary_expr.operator == TOKEN_PLUS || node->data.binary_expr.operator == TOKEN_MINUS)) {
         if (!const_address(cg, node->data.binary_expr.left, symbol, offset, type) ||
             !const_value(cg, codegen_char_is_unsigned(cg->target), node->data.binary_expr.right,
-                         &count, &count_type)) return false;
+                         &count, &count_type) || !pointee_size(*type)) return false;
         if (node->data.binary_expr.operator == TOKEN_MINUS) count = -count;
         *offset += count * pointee_size(*type);
         return true;
     }
-    if (!const_lvalue(cg, node, symbol, offset, type) || !type->array) return false;
+    if (!const_lvalue(cg, node, symbol, offset, type) || !(type->array || is_function(*type))) return false;
     *type = decay(*type);
     return true;
 }
@@ -2591,8 +2713,8 @@ static void emit_global_value(CodeGenerator *cg, ASTNode *node, CType type, ASTN
     const char *symbol;
     CType pointer;
     ASTNode *number = init;
-    if (type.ptr && init->type == AST_CAST_EXPR && init->pointer_depth) {
-        number = init->data.cast_expr.operand;      // (char *)0x1000
+    while (type.ptr && number->type == AST_CAST_EXPR && number->pointer_depth) {
+        number = number->data.cast_expr.operand;      // (char *)0x1000
     }
 
     if (init->type == AST_STRING_LITERAL && type.ptr == 1 && data_type_size(type.base) == 1) {
@@ -2717,6 +2839,7 @@ static void free_state(HostState *hs) {
     free(hs->functions);
     free(hs->strings);
     free(hs->warned);
+    type_free_all(hs->types);
 }
 
 /**
@@ -2815,18 +2938,30 @@ bool codegen_generate(CodeGenerator *cg, ASTNode *ast) {
     size_t static_size = 0;
     hs->static_data = open_memstream(&static_data, &static_size);
     if (!hs->static_data) error_fatal("Out of memory in code generator");
+
+    // The data comes later in the file, but it can use functions that would be left out
+    char *data = NULL;
+    size_t data_size = 0;
+    FILE *output = cg->output_file;
+    cg->output_file = open_memstream(&data, &data_size);
+    if (!cg->output_file) error_fatal("Out of memory in code generator");
+    for (int i = 0; i < count; i++) {
+        if (decls[i]->type != AST_VAR_DECL && decls[i]->type != AST_VARIABLE_DECLARATION) continue;
+        Variable *var = find_variable(hs->globals, hs->global_count, decls[i]->data.var_decl.name);
+        if (var && var->definition == decls[i]) gen_global(cg, decls[i], var);
+    }
+    fclose(cg->output_file);
+    cg->output_file = output;
+
     gen_functions(cg, decls, count);
     fclose(hs->static_data);
 
     codegen_emit(cg, "");
     codegen_emit(cg, ".data");
     fwrite(static_data, 1, static_size, cg->output_file);
+    fwrite(data, 1, data_size, cg->output_file);
     free(static_data);
-    for (int i = 0; i < count; i++) {
-        if (decls[i]->type != AST_VAR_DECL && decls[i]->type != AST_VARIABLE_DECLARATION) continue;
-        Variable *var = find_variable(hs->globals, hs->global_count, decls[i]->data.var_decl.name);
-        if (var && var->definition == decls[i]) gen_global(cg, decls[i], var);
-    }
+    free(data);
 
     // Lets the linker leave out weak symbols that no file defines
     const char *weak = IS_MACOS(cg) ? ".weak_reference" : ".weak";

@@ -550,7 +550,13 @@ bool preprocessor_process_directive(Preprocessor *pp, const char *line) {
         result = false;
     } else if (strcmp(directive, "warning") == 0) {
         preprocessor_warning(pp, "#warning %s", args);
-    } else if (strcmp(directive, "pragma") != 0) {
+    } else if (strcmp(directive, "pragma") == 0) {
+        // It has to stay where it is, so leave it to the lexer
+        if (args && strncmp(args, "pack", 4) == 0) {
+            preprocessor_append_output(pp, "#pragma ");
+            preprocessor_append_output(pp, args);
+        }
+    } else {
         preprocessor_error(pp, "Unknown directive: #%s", directive);
         result = false;
     }

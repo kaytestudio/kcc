@@ -121,12 +121,14 @@ for each CPU and compares the results with the system compiler's.
 
 ### What the ARM64/x86-64 compiler accepts
 
-- `char`, `short`, `int`, `long` (and `long long`), each also `signed` or `unsigned`, `void`, pointers, one-dimensional arrays, `const`
+- `char`, `short`, `int`, `long` (and `long long`), each also `signed` or `unsigned`, `void`, pointers, arrays (also of arrays, and pointers to them), `const`
 - `enum`, with constants usable in array sizes and initializers
 - `struct` and `union`: nested and anonymous ones, pointers to them, `.` and `->`, assignment, passing and returning them by value, `{...}` initializers with `.member =` and `[index] =`, and `(type){...}`
 - `__attribute__` with `packed`, `aligned(N)` and `weak`; ones that only advise the compiler, such as `format`, are ignored
+- Pointers to functions: in variables, tables, members, parameters and return types, with and without a `typedef`
+- `#pragma pack`; other pragmas are ignored
 - `static`, `extern` and `inline` functions; `static` variables inside functions; `extern` and repeated declarations of global variables
-- Functions, prototypes, recursion, calls to the C library including `printf`
+- Functions, prototypes, recursion, calls to the C library including `printf`; `__builtin_bswap16`, `32` and `64`
 - `if`, `while`, `do`, `for`, `switch` (also with `case 1 ... 5`), `break`, `continue`, `goto`, `return`; all operators except the comma operator
 - `typedef`; `size_t`, `uint8_t` and the other fixed-size types are always known
 - Casts, `sizeof`, constant expressions as array sizes, global variables, string and character literals
@@ -134,8 +136,7 @@ for each CPU and compares the results with the system compiler's.
 - `#define` without parameters, `#if`/`#ifdef`/`#elif`/`#else`, `#include "file"`; system headers are skipped
 
 Not yet supported, and reported as errors: bit-fields,
-`float`, `double`, using function pointers,
-multi-dimensional arrays, macros with parameters, operands in inline assembly, and Objective-C.
+`float`, `double`, defining functions with `...`, the comma operator, macros with parameters, operands in inline assembly, and Objective-C.
 
 ### Windows with OpenZinc
 

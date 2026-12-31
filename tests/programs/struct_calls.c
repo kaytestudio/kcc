@@ -23,6 +23,13 @@ struct wire return_wire(struct wire a, int b);
 struct seventeen return_seventeen(int a);
 struct large return_large(struct large a, int b, int c, int d, int e, int f, int g, int h, int i, struct point j);
 
+#pragma pack(push, 1)
+struct cells { char kind; short rows[2][3]; };
+#pragma pack(pop)
+typedef struct cells (*change)(struct cells, int (*)[2]);
+extern change changes[2][2];
+int run_changes(change (*table)[2], struct cells cells);
+
 #ifndef CALLER_ONLY
 int __attribute__((weak)) registers(struct byte a, struct odd b, struct point c, struct twelve d, struct pair e) {
     return a.c + b.c[2] * 3 + c.x * 5 + c.y * 7 + d.v[0] * 11 + d.v[2] * 13 + (int)e.a * 17 + (int)e.b * 19;
@@ -50,6 +57,21 @@ struct large return_large(struct large a, int b, int c, int d, int e, int f, int
     a.tail = j.x * j.y;
     return a;
 }
+
+static struct cells add_cells(struct cells cells, int (*by)[2]) {
+    cells.rows[1][2] += by[1][0];
+    return cells;
+}
+static struct cells clear_cells(struct cells cells, int (*by)[2]) {
+    cells.rows[0][1] = (short)(*by)[1];
+    return cells;
+}
+change changes[2][2] = {{add_cells}, {clear_cells, add_cells}};
+int run_changes(change (*table)[2], struct cells cells) {
+    int by[2][2] = {{1, 2}, {3, 4}};
+    cells = table[1][0](table[0][0](cells, by), by);
+    return cells.kind + cells.rows[0][1] * 10 + cells.rows[1][2] * 100;
+}
 #endif
 
 #ifndef HELPER_ONLY
@@ -76,6 +98,10 @@ int main(void) {
     printf("%ld %ld %u %u %d %d %d\n", pair.a, pair.b, wire.length, wire.port, seventeen.c[0], seventeen.c[1],
            seventeen.c[16]);
     printf("%ld %ld %d\n", large.v[1], large.v[4], large.tail);
+    struct cells cells = {1, {{2, 3, 4}, {5, 6, 7}}};
+    int by[2][2] = {{0, 8}, {9}};
+    printf("%d %d %d\n", run_changes(changes, cells), changes[1][1](cells, by).rows[1][2], changes[0][1] == 0);
+    printf("%d\n", changes[1][0](cells, by).rows[0][1]);
     return 0;
 }
 #endif

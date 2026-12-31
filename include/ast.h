@@ -110,4 +110,12 @@ ASTNode* ast_create_arc_var_decl(DataType type, const char* name,
                                  ASTNode* initializer, ARCQualifier qualifier);
 ASTNode* ast_create_bridge_cast(ARCBridgeCast bridge_type, ASTNode* operand,
                                 DataType target_type);
+// Types that need more than a base type, stars and one array size
+long type_spec_size(TypeSpec type);
+int type_spec_align(TypeSpec type);
+bool type_spec_same(TypeSpec a, TypeSpec b);
+RecordType *type_add(RecordType **list, RecordKind kind, TypeSpec inner);
+TypeSpec type_pointer_to(RecordType **list, TypeSpec type);
+void type_free_all(RecordType *list);
+
 #endif // AST_H

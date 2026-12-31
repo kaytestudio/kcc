@@ -410,6 +410,7 @@ typedef struct Token {
     char *lexeme;            // Alternative name for compatibility
     int line;                // Line number
     int column;              // Column number
+    int pack;                // The #pragma pack in effect here, or 0
     union {
         int int_value;
         float float_value;
@@ -484,6 +485,18 @@ typedef struct {
     ASTNode* operand;         // Expression to dereference
 } PointerDereference;
 
+/**
+ * A type: its base, the number of '*' and an array length. That can't say "a
+ * pointer to an array" or what a function takes, so those are types of their
+ * own, which `record` points at.
+ */
+typedef struct TypeSpec {
+    DataType base;
+    int depth;
+    int array;                  // element count, 0 when not an array, -1 for []
+    struct RecordType *record;
+} TypeSpec;
+
 /** A member of a struct or union. */
 typedef struct RecordField {
     char *name;                 // NULL for an anonymous struct or union
@@ -495,8 +508,20 @@ typedef struct RecordField {
     long offset;
 } RecordField;
 
-/** A struct or union type. The parser owns these; the AST points at them. */
+typedef enum {
+    RECORD_STRUCT,              // or a union
+    RECORD_ARRAY,               // an array inside another one, or behind a pointer
+    RECORD_FUNCTION
+} RecordKind;
+
+/** A struct, union, array or function type. The parser owns these; the AST points at them. */
 typedef struct RecordType {
+    RecordKind kind;
+    TypeSpec inner;             // the whole array, or what a function returns
+    TypeSpec *params;           // of a function
+    int param_count;
+    bool is_variadic;
+    bool has_prototype;         // false for "()", which says nothing about the parameters
     char *tag;                  // NULL when it has none
     bool is_union;
     bool complete;              // its members are known
@@ -530,7 +555,8 @@ struct ASTNode {
     bool is_used;                // called, or has the used attribute
     struct ASTNode *next_declared;  // the next variable in "int a, b;" outside functions
     int align;                   // from an aligned attribute, or 0
-    RecordType *record;          // the type, when it is a struct or union
+    RecordType *record;          // the type, when it is a struct, union, array or function
+    RecordType *signature;       // the type of a declared function
 
     // Where a value goes in the initializer list that holds it
     char *init_field;            // .name = value
@@ -646,7 +672,8 @@ struct ASTNode {
         } unary_expr;
 
         struct {
-            char *function_name;
+            char *function_name;            // empty when callee is set
+            struct ASTNode *callee;         // a pointer to the function, or NULL
             struct ASTNode **arguments;
             int argument_count;
         } call_expr;
@@ -864,6 +891,9 @@ typedef struct Lexer {
     size_t input_length;
     bool objc_mode;              // Enable Objective-C syntax
     bool char_unsigned;          // Plain char is unsigned on the target
+    int pack;                    // Set by #pragma pack, 0 when there is none
+    int pack_stack[32];
+    int pack_depth;
 } Lexer;
 
 /**

@@ -242,7 +242,52 @@ static const struct {
     {"->", TOKEN_ARROW},
 };
 
+/** Reads what follows "#pragma pack": (), (n), (push), (push, n), (pop) or (show). */
+static void lexer_read_pack(Lexer *lexer, const char *text) {
+    char inside[64], word[8] = "", rest = 0;
+    int size = -1;
+    bool valid = sscanf(text, " ( %63[^)]", inside) == 1;
+    if (!valid) {
+        // "()" goes back to the normal layout
+        while (isspace((unsigned char)*text)) text++;
+        if (*text == '(') text++;
+        while (isspace((unsigned char)*text)) text++;
+        valid = *text == ')';
+        size = 0;
+    } else if (sscanf(inside, "%d %c", &size, &rest) != 1) {
+        size = -1;
+        rest = 0;
+        int found = sscanf(inside, "%7[a-z] %c", word, &rest);
+        if (found == 2) valid = rest == ',' && sscanf(strchr(inside, ',') + 1, "%d %c", &size, &rest) == 1;
+        if (strcmp(word, "show") == 0) return;
+        if (strcmp(word, "push") != 0 && strcmp(word, "pop") != 0) valid = false;
+    }
+    if (!valid || (size != -1 && size != 0 && size != 1 && size != 2 && size != 4 && size != 8 && size != 16)) {
+        error_syntax(lexer->line, 1, "This #pragma pack is not supported");
+        return;
+    }
+    if (strcmp(word, "push") == 0) {
+        if (lexer->pack_depth == 32) {
+            error_syntax(lexer->line, 1, "Too many #pragma pack(push)");
+            return;
+        }
+        lexer->pack_stack[lexer->pack_depth++] = lexer->pack;
+    } else if (strcmp(word, "pop") == 0) {
+        if (lexer->pack_depth) lexer->pack = lexer->pack_stack[--lexer->pack_depth];
+        else fprintf(stderr, "Warning at line %d: #pragma pack(pop) without a push\n", lexer->line);
+    }
+    if (size >= 0) lexer->pack = size;
+}
+
+static Token lexer_read_token(Lexer *lexer);
+
 Token lexer_next_token(Lexer *lexer) {
+    Token token = lexer_read_token(lexer);
+    token.pack = lexer->pack;
+    return token;
+}
+
+static Token lexer_read_token(Lexer *lexer) {
     Token token;
     memset(&token, 0, sizeof(Token));
 
@@ -266,6 +311,19 @@ Token lexer_next_token(Lexer *lexer) {
                 advance(lexer);
             }
             lexer->line = line;
+            continue;
+        }
+
+        // Other pragmas have no effect
+        if (c == '#' && lexer->column == 1 && strncmp(lexer->input + lexer->pos, "#pragma", 7) == 0) {
+            const char *text = lexer->input + lexer->pos + 7;
+            while (*text == ' ' || *text == '\t') text++;
+            if (strncmp(text, "pack", 4) == 0 && !isalnum((unsigned char)text[4]) && text[4] != '_') {
+                lexer_read_pack(lexer, text + 4);
+            }
+            while (current_char(lexer) != '\0' && current_char(lexer) != '\n') {
+                advance(lexer);
+            }
             continue;
         }
 

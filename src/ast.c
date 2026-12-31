@@ -2,6 +2,7 @@
 
 #include "types.h"
 #include "ast.h"
+#include "error.h"
 #include <stdlib.h>
 #include <string.h>
 ASTNode *ast_create_typedef(ASTNode *base_type, const char *alias_name);
@@ -438,6 +439,7 @@ void ast_destroy(ASTNode *node) {
 
         case AST_FUNCTION_CALL:
             free(node->data.call_expr.function_name);
+            ast_destroy(node->data.call_expr.callee);
             for (int i = 0; i < node->data.call_expr.argument_count; i++) {
                 ast_destroy(node->data.call_expr.arguments[i]);
             }
@@ -1279,4 +1281,73 @@ void ast_add_statement_to_case(ASTNode *case_node, ASTNode *stmt) {
         sizeof(ASTNode*) * case_node->data.case_stmt.statement_count
     );
     case_node->data.case_stmt.statements[case_node->data.case_stmt.statement_count - 1] = stmt;
+}
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/** The size of a type, or 0 when it is not complete or not supported. */
+long type_spec_size(TypeSpec type) {
+    if (type.array < 0) return 0;
+    long size = type.depth ? 8 : type.record ? type.record->size : data_type_size(type.base);
+    return type.array ? size * type.array : size;
+}
+
+int type_spec_align(TypeSpec type) {
+    if (!type.depth && type.record) return type.record->align;
+    type.array = 0;
+    long size = type_spec_size(type);
+    return size ? (int)size : 1;
+}
+
+/** True if two types are compatible: an array size or parameters left out match any. */
+bool type_spec_same(TypeSpec a, TypeSpec b) {
+    if (a.base != b.base || a.depth != b.depth || !a.array != !b.array ||
+        (a.array > 0 && b.array > 0 && a.array != b.array) || !a.record != !b.record) return false;
+    if (a.record == b.record) return true;
+    if (a.record->kind != b.record->kind || a.record->kind == RECORD_STRUCT ||
+        !type_spec_same(a.record->inner, b.record->inner)) return false;
+    if (a.record->kind == RECORD_ARRAY || !a.record->has_prototype || !b.record->has_prototype) return true;
+    if (a.record->param_count != b.record->param_count ||
+        a.record->is_variadic != b.record->is_variadic) return false;
+    for (int i = 0; i < a.record->param_count; i++) {
+        if (!type_spec_same(a.record->params[i], b.record->params[i])) return false;
+    }
+    return true;
+}
+
+/** Makes an array or function type out of the whole array or the returned type. */
+RecordType *type_add(RecordType **list, RecordKind kind, TypeSpec inner) {
+    RecordType *type = calloc(1, sizeof(RecordType));
+    if (!type) error_fatal("Memory allocation failed");
+    type->kind = kind;
+    type->inner = inner;
+    type->align = 1;
+    if (kind == RECORD_ARRAY) {
+        type->size = type_spec_size(inner);
+        type->align = type_spec_align(inner);
+    }
+    type->complete = true;
+    type->next = *list;
+    *list = type;
+    return type;
+}
+
+TypeSpec type_pointer_to(RecordType **list, TypeSpec type) {
+    if (type.array) type = (TypeSpec){TYPE_ARRAY, 0, 0, type_add(list, RECORD_ARRAY, type)};
+    type.depth++;
+    return type;
+}
+
+void type_free_all(RecordType *list) {
+    while (list) {
+        RecordType *type = list;
+        list = type->next;
+        for (int i = 0; i < type->field_count; i++) free(type->fields[i].name);
+        free(type->fields);
+        free(type->params);
+        free(type->tag);
+        free(type);
+    }
 }
