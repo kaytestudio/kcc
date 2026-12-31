@@ -1,9 +1,12 @@
 // A small model of a Sega Saturn, to run programs that use the SDK: the SH-2,
 // the memory and the registers that the SDK uses. It is stricter than the
 // hardware: whatever a real Saturn would ignore or do wrong stops it with an
-// error. It shows no picture and makes no sound.
+// error. It draws only what VDP1
+// does with 16-bit colors, and makes no sound.
 //
 // Usage: machine [end of the code, which must not change] <program.bin>
+//        machine -d <image.iso> <frames> <picture.ppm>
+//                                      starts a disc as emulators without a boot ROM do
 //        machine -r2d <program.bin>     runs the programs of tests/sh2, which are for another machine
 #include <stdarg.h>
 #include <stdbool.h>
@@ -56,12 +59,13 @@ static void put(u8 *to, int size, u32 value) {
 // CD block: a disc with one data track and two audio tracks
 // ---------------------------------------------------------------------------
 
-#define DATA_SECTORS    400
-#define AUDIO_1         (150 + DATA_SECTORS)
-#define AUDIO_2         (AUDIO_1 + 1000)
-#define DISC_END        (AUDIO_2 + 2000)
+// Or the disc of an image, which has no audio
+static u32 data_sectors = 400, audio_sectors = 1000;
+#define AUDIO_1         (150 + data_sectors)
+#define AUDIO_2         (AUDIO_1 + audio_sectors)
+#define DISC_END        (AUDIO_2 + 2 * audio_sectors)
 
-static u8 disc[DATA_SECTORS][2048];
+static u8 (*disc)[2048];
 static u16 cd_hirq = 1, cd_cr[4];
 static int cd_status = 1, cd_sector_size = 2048;
 static u32 cd_fad = 150, cd_end;
@@ -92,6 +96,7 @@ static int add_record(u8 *to, const char *name, int name_length, u32 sector, u32
 static u8 file_byte(u32 i) { return (u8)(i * 7 + (i >> 8)); }
 
 static void make_disc(void) {
+    disc = calloc(data_sectors, 2048);
     u8 *volume = disc[16];
     memcpy(volume, "\1CD001\1", 7);
     memset(volume + 40, ' ', 32);
@@ -131,10 +136,12 @@ static void cd_command(void) {
         case 0x02: {
             memset(cd_transfer, 0xFF, 408);
             put(cd_transfer, 4, 0x41000000 | 150);
-            put(cd_transfer + 4, 4, 0x01000000 | AUDIO_1);
-            put(cd_transfer + 8, 4, 0x01000000 | AUDIO_2);
+            if (audio_sectors) {
+                put(cd_transfer + 4, 4, 0x01000000 | AUDIO_1);
+                put(cd_transfer + 8, 4, 0x01000000 | AUDIO_2);
+            }
             put(cd_transfer + 99 * 4, 4, 0x41010000);
-            put(cd_transfer + 100 * 4, 4, 0x01030000);
+            put(cd_transfer + 100 * 4, 4, audio_sectors ? 0x01030000 : 0x41010000);
             put(cd_transfer + 101 * 4, 4, 0x01000000 | DISC_END);
             cd_transfer_kind = INFO, cd_transfer_size = 408, cd_transfer_at = 0;
             cd_cr[0] = (u16)(cd_status << 8), cd_cr[1] = 204, cd_cr[2] = cd_cr[3] = 0;
@@ -189,7 +196,7 @@ static void cd_command(void) {
             int header = cd_sector_size == 2352 ? 16 : 0;
             memset(cd_transfer, 0, sizeof(cd_transfer));
             if (header) memset(cd_transfer + 1, 0xFF, 10);
-            if (sector < DATA_SECTORS) memcpy(cd_transfer + header, disc[sector], 2048);
+            if (sector < data_sectors) memcpy(cd_transfer + header, disc[sector], 2048);
             memmove(cd_buffer, cd_buffer + 1, (size_t)--cd_buffered * sizeof(u32));
             cd_transfer_kind = SECTOR, cd_transfer_size = cd_sector_size, cd_transfer_at = 0;
             cd_report(0);
@@ -321,6 +328,76 @@ static void dma(int level) {
     raise_interrupt(11 - level);
 }
 
+// ---- VDP1: draws its list of commands, which has to come to its end ----
+
+static u16 drawing[224][320];
+static bool draws_pictures;
+
+static void draw_pixel(int x, int y, u16 color) {
+    if (x >= 0 && x < 320 && y >= 0 && y < 224) drawing[y][x] = color;
+}
+
+static int draw_list(void) {
+    int count = 0, center_x = 0, center_y = 0;
+    memset(drawing, 0, sizeof(drawing));
+    for (u32 at = 0; !(get(vdp1_ram + at, 2) & 0x8000); count++) {
+        u8 *command = vdp1_ram + at;
+        u32 ctrl = get(command, 2), mode = get(command + 4, 2), color = get(command + 6, 2);
+        int x[4], y[4];
+        for (int i = 0; i < 4; i++) {
+            x[i] = (int16_t)get(command + 12 + 4 * i, 2) + center_x;
+            y[i] = (int16_t)get(command + 14 + 4 * i, 2) + center_y;
+        }
+        if (draws_pictures) switch (ctrl & 15) {
+            case 0: {
+                u32 from = get(command + 8, 2) * 8, size = get(command + 10, 2);
+                int width = (int)(size >> 8 & 63) * 8, height = (int)(size & 255);
+                if (mode != 0xA8) stop("Sprite with mode %04x", mode);
+                for (int i = 0; i < width * height; i++) {
+                    u32 pixel = get(vdp1_ram + ((from + 2 * (u32)i) & 0x7FFFF), 2);
+                    if (pixel) draw_pixel(x[0] + i % width, y[0] + i / width, (u16)pixel);
+                }
+                break;
+            }
+            case 4:
+                if (mode != 0x80 || !(color & 0x8000)) stop("Polygon with mode %04x and color %04x", mode, color);
+                // Inside is where all sides are on the right
+                for (int py = 0; py < 224; py++) for (int px = 0; px < 320; px++) {
+                    bool inside = true;
+                    for (int i = 0; i < 4; i++) {
+                        int next = (i + 1) & 3;
+                        inside &= (x[next] - x[i]) * (py - y[i]) - (y[next] - y[i]) * (px - x[i]) >= 0;
+                    }
+                    if (inside) draw_pixel(px, py, (u16)color);
+                }
+                break;
+            case 9: if (x[2] != 319 || y[2] != 223) stop("Clips to %d, %d", x[2], y[2]); break;
+            case 10: center_x = x[0] - center_x, center_y = y[0] - center_y; break;
+            default: stop("VDP1 command %x", ctrl);
+        }
+        if (count > 10000) stop("The list of VDP1 commands has no end");
+        at = (ctrl >> 12 & 3) == 1 ? get(command + 2, 2) * 8 : at + 32;
+        at &= 0x7FFFF;
+    }
+    return count;
+}
+
+// What the television shows: VDP1's pixels, and the back color around them
+static void save_picture(const char *path) {
+    if (!(vdp2[0] & 0x8000)) stop("The display is off");
+    if (vdp2[0xE0 / 2] != 0x20 || !(vdp2[0xF0 / 2] & 7)) stop("VDP2 does not show the pixels of VDP1");
+    if (vdp2[0x20 / 2]) stop("VDP2 shows backgrounds");
+    u32 back = get(vdp2_ram + (((u32)(vdp2[0xAC / 2] & 3) << 16 | vdp2[0xAE / 2]) * 2), 2);
+    FILE *file = fopen(path, "wb");
+    if (!file) stop("Cannot write %s", path);
+    fprintf(file, "P6 320 224 255\n");
+    for (int i = 0; i < 320 * 224; i++) {
+        u32 color = drawing[i / 320][i % 320] ? drawing[i / 320][i % 320] : back;
+        for (int j = 0; j < 15; j += 5) fputc((int)((color >> j & 31) * 255 / 31), file);
+    }
+    fclose(file);
+}
+
 static u32 device_read(u32 address, int size) {
     u32 a = address & 0x07FFFFFF;
     if (a >= 0x00100000 && a < 0x00100080) {
@@ -364,15 +441,7 @@ static void device_write(u32 address, int size, u32 value) {
     } else if (a >= 0x05D00000 && a < 0x05D0000E && size == 2) {
         vdp1[(a & 0x1F) / 2] = (u16)value;
         if (a == 0x05D00004 && value) {
-            // Draws the list: it has to come to its end
-            int count = 0;
-            u32 at = 0;
-            for (; !(get(vdp1_ram + at, 2) & 0x8000); count++) {
-                if (count > 10000) stop("The list of VDP1 commands has no end");
-                u32 link = get(vdp1_ram + at + 2, 2) * 8;
-                at = (get(vdp1_ram + at, 2) >> 12 & 3) == 1 ? link : at + 32;
-                at &= 0x7FFFF;
-            }
+            int count = draw_list();
             vdp1[8] = 2;
             if (value == 1) printf("machine: VDP1 draws %d commands\n", count);
         }
@@ -722,12 +791,49 @@ static void swap_cpus(void) {
     is_slave = !is_slave;
 }
 
+// Loads what the boot ROM would, and from where emulators without one do. A real
+// boot ROM also compares the security code, and runs it.
+static void start_disc(FILE *file) {
+    disc = calloc(330000, 2048);
+    data_sectors = (u32)fread(disc, 2048, 330000, file);
+    audio_sectors = 0;
+    if (data_sectors < 300) stop("A track has at least 300 sectors");
+    u8 *boot = disc[0], *volume = disc[16];
+    if (memcmp(boot, "SEGA SEGASATURN ", 16)) stop("Not a Saturn disc");
+    u32 boot_size = get(boot + 0xE0, 4), to = get(boot + 0xF0, 4);
+    if (boot_size < 0x1000 || boot_size > 0x8000) stop("Start of %u bytes", boot_size);
+    memcpy(high_ram + 0x2000, boot, boot_size);
+    if (memcmp(volume, "\1CD001\1", 8) || get(volume + 84, 4) != data_sectors) stop("No ISO 9660 file system of the disc's size");
+    // Both tables of folders, little- and big-endian, lead to folders that start with themselves
+    for (int is_big = 0; is_big < 2; is_big++) {
+        const u8 *table = disc[is_big ? get(volume + 148, 4) : (u32)volume[140] | (u32)volume[141] << 8];
+        for (u32 i = 0; i < get(volume + 136, 4); i += 8 + ((table[i] + 1u) & ~1u)) {
+            u32 sector = is_big ? get(table + i + 2, 4) : (u32)table[i + 2] | (u32)table[i + 3] << 8;
+            if (!table[i] || sector >= data_sectors || get(disc[sector] + 6, 4) != sector) stop("Wrong table of folders");
+        }
+    }
+    // The first file is after the folder itself and the one it is in
+    u8 *entry = disc[get(volume + 156 + 6, 4)];
+    entry += entry[0];
+    entry += entry[0];
+    u32 sector = get(entry + 6, 4), size = get(entry + 14, 4);
+    if (!entry[0] || entry[25] & 2 || sector + size / 2048 >= data_sectors) stop("No program on the disc");
+    if (to < 0x06004000 || to + size > 0x06100000) stop("%u bytes to %08x", size, to);
+    printf("machine: starts %.*s, %u bytes\n", entry[32], entry + 33, size);
+    memcpy(high_ram + (to & 0xFFFFF), disc[sector], size);
+    pc = 0x06002E00;
+    r[15] = get(boot + 0xE4, 4);
+    sr = 0;
+    draws_pictures = true;
+}
+
 int main(int count, char **args) {
+    bool is_disc = count == 5 && strcmp(args[1], "-d") == 0;
     bool is_other = count == 3 && strcmp(args[1], "-r2d") == 0;
     u32 end = count == 3 && !is_other ? (u32)strtoul(args[1], NULL, 16) : 0;
-    FILE *file = count > 1 ? fopen(args[count - 1], "rb") : NULL;
-    if (!file || count > 3) {
-        fprintf(stderr, "Usage: machine [-r2d | end of the code] <program.bin>\n");
+    FILE *file = count > 1 ? fopen(args[is_disc ? 2 : count - 1], "rb") : NULL;
+    if (!file || (count > 3 && !is_disc)) {
+        fprintf(stderr, "Usage: machine [-r2d | end of the code] <program.bin>\n       machine -d <image.iso> <frames> <picture.ppm>\n");
         return 2;
     }
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
@@ -742,12 +848,17 @@ int main(int count, char **args) {
         room = 0x800000;
         pc = 0xAC800000;
     }
-    if (!fread(to, 1, room, file)) stop("%s is empty", args[count - 1]);
-    fclose(file);
     text_end = end ? end : LOAD_ADDRESS;
     r[15] = is_other ? 0xACFFFFF0 : 0x06002000;
-    make_disc();
+    if (is_disc) {
+        start_disc(file);
+    } else {
+        if (!fread(to, 1, room, file)) stop("%s is empty", args[count - 1]);
+        make_disc();
+    }
+    fclose(file);
 
+    uint64_t last_step = is_disc ? strtoull(args[3], NULL, 10) * FRAME : 0;
     bool started = false;
     for (steps = 1; steps < (is_other ? 2000000000u : 400000000u); steps++) {
         step(false);
@@ -758,7 +869,15 @@ int main(int count, char **args) {
             smpc[0x63] = 0;
         }
         if (steps % FRAME == VBLANK) raise_interrupt(0);
-        if (steps % FRAME == 0) raise_interrupt(1);
+        if (steps % FRAME == 0) {
+            raise_interrupt(1);
+            if (vdp1[2] == 2) draw_list();
+            if (steps == last_step) {
+                save_picture(args[4]);
+                printf("machine: frame %s\n", args[3]);
+                return 0;
+            }
+        }
         interrupts();
         if (slave_runs) {
             swap_cpus();

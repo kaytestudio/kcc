@@ -34,12 +34,23 @@ void vdp2_init(void) {
     VDP2_PRINB = 0x0203;
     VDP2_PRIR = 0x0001;
 
+    // Pixels of VDP1 with the highest bit set are colors, and not numbers of one
+    VDP2_SPCTL = 0x0020;
+
     // Clear VRAM and CRAM
     saturn_clear(VDP2_VRAM, 0x80000);
     saturn_clear(VDP2_CRAM, 0x1000);
 
+    vdp2_set_back_color(0);
+
     // Display on: 320x224, non-interlace
     VDP2_TVMD = 0x8000;
+}
+
+void vdp2_set_back_color(uint16_t color) {
+    *(volatile uint16_t *)(VDP2_VRAM + 0x7FFFE) = color;
+    VDP2_BKTAU = 0x7FFFE / 2 >> 16;
+    VDP2_BKTAL = 0x7FFFE / 2 & 0xFFFF;
 }
 
 void vdp2_enable_bg(uint16_t bg_mask) {

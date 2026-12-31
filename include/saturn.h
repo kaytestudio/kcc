@@ -13,6 +13,9 @@
 #define BOOT_ROM            0x00000000
 #define WORK_RAM_LOW        0x00200000      // 1 MB, slower, and the SCU's DMA can't use it
 #define WORK_RAM_HIGH       0x06000000      // 1 MB; the first 16 KB belong to the boot ROM
+// A color of 16 bits for VDP1 and VDP2, from 0 to 31 each
+#define SATURN_RGB(r, g, b) (0x8000 | (b) << 10 | (g) << 5 | (r))
+
 #define UNCACHED(address)   ((address) | 0x20000000)
 #define VDP1_VRAM           0x25C00000      // 512 KB
 #define VDP1_FB             0x25C80000      // 256 KB
