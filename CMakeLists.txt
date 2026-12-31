@@ -16,6 +16,12 @@ option(INSTALL_GCC_SH2 "Install GCC SH2 to system" ON)
 # GCC SH2 installation prefix
 set(GCC_SH2_PREFIX "${CMAKE_BINARY_DIR}/toolchain" CACHE PATH "GCC SH2 installation prefix")
 
+option(BUILD_GCC_SH4 "Build GCC SH4 cross-compiler from source" OFF)
+option(INSTALL_GCC_SH4 "Install GCC SH4 to system" OFF)
+
+# GCC SH4 installation prefix
+set(GCC_SH4_PREFIX "${CMAKE_BINARY_DIR}/toolchain-sh4" CACHE PATH "GCC SH4 installation prefix")
+
 # ========================================
 # Target platform options
 # ========================================
@@ -24,6 +30,12 @@ option(KCC_SATURN_DUAL_CPU "Enable dual SH-2 CPU support" OFF)
 
 option(KCC_TARGET_DREAMCAST "Build for Sega Dreamcast (SH-4)" OFF)
 option(KCC_DREAMCAST_VMU "Enable VMU (Visual Memory Unit) support" ON)
+
+option(BUILD_OPENZINC "Build the OpenZinc SDK: text-mode windows for ARM64/x86-64 programs (downloads OpenZinc, 88 MB)" OFF)
+option(BUILD_OPENZINC_MOTIF "Also build OpenZinc's graphical version for X11 (downloads and builds Motif on macOS)" OFF)
+set(OPENZINC_DIR "$ENV{HOME}/.kcc/openzinc" CACHE PATH "Where OpenZinc is downloaded to and built")
+set(OPENZINC_ARCHIVE "" CACHE FILEPATH "A copy of OZ1.zip to use instead of downloading it")
+set(OPENZINC_MOTIF_ARCHIVE "" CACHE FILEPATH "A copy of motif-2.3.8.tar.gz to use instead of downloading it")
 
 # Main file selection
 if(KCC_TARGET_SATURN)
@@ -231,6 +243,7 @@ set(SHARED_SOURCES
         src/parser.c
         src/ast.c
         src/codegen.c
+        src/host_codegen.c
         src/error.c
         src/symbol_table.c
         src/preprocessor.c
@@ -600,6 +613,167 @@ if(KCC_TARGET_DREAMCAST)
 endif()
 
 # ========================================
+# OpenZinc SDK library target
+# ========================================
+# Zinc's source is not in this repository. It is downloaded, changed and built
+# in OPENZINC_DIR, in the user's own folder: see openzinc_sdk/README.md.
+if((BUILD_OPENZINC OR BUILD_OPENZINC_MOTIF)
+        AND UNIX AND NOT KCC_TARGET_SATURN AND NOT KCC_TARGET_DREAMCAST)
+    # Sets VARIABLE to the user's own copy of the file, or else downloads it
+    function(openzinc_archive VARIABLE COPY NAME URL SHA256)
+        set(FILE "${COPY}")
+        if(NOT FILE)
+            set(FILE "${OPENZINC_DIR}/downloads/${NAME}")
+        endif()
+        set(FOUND "")
+        if(EXISTS "${FILE}")
+            file(SHA256 "${FILE}" FOUND)
+        endif()
+        if(NOT FOUND STREQUAL SHA256)
+            if(COPY)
+                message(FATAL_ERROR "${COPY} is not the original ${NAME}")
+            endif()
+            message(STATUS "Downloading ${NAME} to ${OPENZINC_DIR}/downloads")
+            file(DOWNLOAD "${URL}" "${FILE}" EXPECTED_HASH SHA256=${SHA256})
+        endif()
+        set(${VARIABLE} "${FILE}" PARENT_SCOPE)
+    endfunction()
+
+    openzinc_archive(ZINC_ARCHIVE "${OPENZINC_ARCHIVE}" OZ1.zip
+            "https://downloads.sourceforge.net/project/open-zinc/OZ1.zip"
+            caf19337a412f28f2b282448cb7ca21cb7c73fd2fbf72ed02063ea3e94c701be)
+    execute_process(
+            COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/openzinc_sdk/get_zinc.sh" "${ZINC_ARCHIVE}" "${OPENZINC_DIR}"
+            RESULT_VARIABLE ZINC_RESULT)
+    if(NOT ZINC_RESULT EQUAL 0)
+        message(FATAL_ERROR "Could not unpack OpenZinc")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            openzinc_sdk/get_zinc.sh openzinc_sdk/openzinc.patch openzinc_sdk/zinc_files.txt
+            openzinc_sdk/include/openzinc.h)
+    set(ZINC_SRC "${OPENZINC_DIR}/zinc-4.2/src")
+endif()
+
+if(BUILD_OPENZINC AND UNIX AND NOT KCC_TARGET_SATURN AND NOT KCC_TARGET_DREAMCAST)
+    # On macOS the system's curses, which has both CPUs, not Homebrew's
+    if(APPLE)
+        set(CURSES_FOUND TRUE)
+    else()
+        find_package(Curses)
+    endif()
+
+    if(CURSES_FOUND)
+        # The other .cpp files in this folder are included by these
+        file(GLOB OPENZINC_SOURCES
+                "${ZINC_SRC}/d_*.cpp"
+                "${ZINC_SRC}/g_*.cpp"
+                "${ZINC_SRC}/z_*.cpp"
+                "${ZINC_SRC}/i_str*.cpp"
+        )
+        list(APPEND OPENZINC_SOURCES
+                "${ZINC_SRC}/i_curses.cpp"
+                "${ZINC_SRC}/i_file.cpp"
+                "${ZINC_SRC}/i_map.cpp"
+                "${ZINC_SRC}/i_type.cpp"
+                openzinc_sdk/src/openzinc_c.cpp
+                openzinc_sdk/src/z_main.cpp
+        )
+        add_library(openzinc STATIC ${OPENZINC_SOURCES})
+        target_include_directories(openzinc PUBLIC "${OPENZINC_DIR}/include" PRIVATE "${ZINC_SRC}" ${CURSES_INCLUDE_DIRS})
+        target_compile_definitions(openzinc PUBLIC ZIL_CURSES ZIL_KCC)
+        # Zinc is 1990s C++
+        target_compile_options(openzinc PRIVATE
+                -w -fsigned-char -fno-strict-aliasing -fwrapv -fno-exceptions -fno-rtti)
+        set_target_properties(openzinc PROPERTIES CXX_STANDARD 98
+                ARCHIVE_OUTPUT_DIRECTORY "${OPENZINC_DIR}/lib")
+        if(APPLE)
+            # kcc makes programs for both CPUs, whichever one it runs on
+            set_target_properties(openzinc PROPERTIES OSX_ARCHITECTURES "arm64;x86_64")
+        endif()
+
+        install(TARGETS openzinc ARCHIVE DESTINATION lib/kcc)
+        install(DIRECTORY "${OPENZINC_DIR}/include/" DESTINATION include/kcc/openzinc)
+        install(FILES openzinc_sdk/COPYING.txt openzinc_sdk/COPYING.LESSOR.txt
+                DESTINATION share/kcc/openzinc)
+    else()
+        message(STATUS "Curses not found - skipping the OpenZinc SDK")
+    endif()
+endif()
+
+# The graphical version, for X11
+if(BUILD_OPENZINC_MOTIF AND UNIX AND NOT KCC_TARGET_SATURN AND NOT KCC_TARGET_DREAMCAST)
+    if(APPLE)
+        # XQuartz's X11 has both CPUs, Homebrew's doesn't
+        set(OPENZINC_X11 "/opt/X11" CACHE PATH "XQuartz folder")
+        if(NOT EXISTS "${OPENZINC_X11}/include/X11/Intrinsic.h")
+            message(FATAL_ERROR "BUILD_OPENZINC_MOTIF needs XQuartz: https://www.xquartz.org")
+        endif()
+        if(OPENZINC_DIR MATCHES " ")
+            message(FATAL_ERROR "Motif can't be built in a folder with a space in its name: set OPENZINC_DIR")
+        endif()
+        openzinc_archive(MOTIF_ARCHIVE "${OPENZINC_MOTIF_ARCHIVE}" motif-2.3.8.tar.gz
+                "https://downloads.sourceforge.net/project/motif/Motif%202.3.8%20Source%20Code/motif-2.3.8.tar.gz"
+                859b723666eeac7df018209d66045c9853b50b4218cecadb794e2359619ebce7)
+
+        set(MOTIF_LIBRARIES)
+        foreach(CPU arm64 x86_64)
+            set(MOTIF_PREFIX "${OPENZINC_DIR}/motif/${CPU}")
+            add_custom_command(OUTPUT "${MOTIF_PREFIX}/lib/libXm.a"
+                    COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/openzinc_sdk/build_motif.sh"
+                            "${MOTIF_ARCHIVE}" ${CPU} "${OPENZINC_DIR}/motif/build-${CPU}"
+                            "${MOTIF_PREFIX}" "${OPENZINC_X11}"
+                    DEPENDS openzinc_sdk/build_motif.sh "${MOTIF_ARCHIVE}"
+                    COMMENT "Building Motif for ${CPU}" VERBATIM)
+            list(APPEND MOTIF_LIBRARIES "${MOTIF_PREFIX}/lib/libXm.a")
+        endforeach()
+        set(MOTIF_LIBRARY "${OPENZINC_DIR}/lib/libXm.a")
+        add_custom_command(OUTPUT "${MOTIF_LIBRARY}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${OPENZINC_DIR}/lib"
+                COMMAND lipo -create ${MOTIF_LIBRARIES} -output "${MOTIF_LIBRARY}"
+                DEPENDS ${MOTIF_LIBRARIES} VERBATIM)
+        add_custom_target(motif DEPENDS "${MOTIF_LIBRARY}")
+        set(MOTIF_INCLUDE_DIRS "${OPENZINC_DIR}/motif/arm64/include" "${OPENZINC_X11}/include")
+        install(FILES "${MOTIF_LIBRARY}" DESTINATION lib/kcc)
+    else()
+        find_path(MOTIF_INCLUDE_DIRS Xm/Xm.h)
+        find_library(MOTIF_LIBRARY Xm)
+        if(NOT MOTIF_INCLUDE_DIRS OR NOT MOTIF_LIBRARY)
+            message(FATAL_ERROR "BUILD_OPENZINC_MOTIF needs Motif's development files (libmotif-dev)")
+        endif()
+    endif()
+
+    file(GLOB OPENZINC_MOTIF_SOURCES
+            "${ZINC_SRC}/m_*.cpp"
+            "${ZINC_SRC}/g_*.cpp"
+            "${ZINC_SRC}/z_*.cpp"
+            "${ZINC_SRC}/i_str*.cpp"
+    )
+    list(APPEND OPENZINC_MOTIF_SOURCES
+            "${ZINC_SRC}/i_file.cpp"
+            "${ZINC_SRC}/i_map.cpp"
+            "${ZINC_SRC}/i_type.cpp"
+            openzinc_sdk/src/openzinc_c.cpp
+            openzinc_sdk/src/z_main.cpp
+    )
+    add_library(openzinc_motif STATIC ${OPENZINC_MOTIF_SOURCES})
+    target_include_directories(openzinc_motif PUBLIC "${OPENZINC_DIR}/include" ${MOTIF_INCLUDE_DIRS} PRIVATE "${ZINC_SRC}")
+    target_compile_definitions(openzinc_motif PUBLIC ZIL_KCC)
+    target_compile_options(openzinc_motif PRIVATE
+            -w -fsigned-char -fno-strict-aliasing -fwrapv -fno-exceptions -fno-rtti)
+    set_target_properties(openzinc_motif PROPERTIES CXX_STANDARD 98 OUTPUT_NAME openzinc-motif
+            ARCHIVE_OUTPUT_DIRECTORY "${OPENZINC_DIR}/lib")
+    if(APPLE)
+        add_dependencies(openzinc_motif motif)
+        set_target_properties(openzinc_motif PROPERTIES OSX_ARCHITECTURES "arm64;x86_64")
+    endif()
+
+    install(TARGETS openzinc_motif ARCHIVE DESTINATION lib/kcc)
+    install(DIRECTORY "${OPENZINC_DIR}/include/" DESTINATION include/kcc/openzinc)
+    install(FILES openzinc_sdk/COPYING.txt openzinc_sdk/COPYING.LESSOR.txt
+            DESTINATION share/kcc/openzinc)
+endif()
+
+# ========================================
 # Testing
 # ========================================
 enable_testing()
@@ -668,9 +842,29 @@ if(TEST_SOURCES_EXIST)
 
     add_test(NAME KCC_Tests COMMAND kcc_tests)
 
+    # Compile and run real programs for each CPU this machine can run
+    if(UNIX AND NOT KCC_TARGET_SATURN AND NOT KCC_TARGET_DREAMCAST)
+        add_test(NAME KCC_Programs
+                COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_programs.sh $<TARGET_FILE:kcc>)
+
+        # The same for a program that uses OpenZinc
+        find_package(Python3 COMPONENTS Interpreter)
+        if(TARGET openzinc AND Python3_FOUND)
+            add_test(NAME KCC_OpenZinc
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_openzinc.py
+                    $<TARGET_FILE:kcc> $<TARGET_FILE:openzinc>)
+        endif()
+        if(TARGET openzinc_motif AND Python3_FOUND)
+            add_test(NAME KCC_OpenZinc_Motif
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_openzinc_motif.py
+                    $<TARGET_FILE:kcc> $<TARGET_FILE:openzinc_motif> ${MOTIF_INCLUDE_DIRS})
+            set_tests_properties(KCC_OpenZinc_Motif PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
+    endif()
+
     add_custom_target(test_all
             COMMAND ${CMAKE_CTEST_COMMAND} --verbose
-            DEPENDS kcc_tests
+            DEPENDS kcc_tests kcc
     )
 else()
     message(STATUS "Skipping test executable creation - test files not found")

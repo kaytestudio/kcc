@@ -6,12 +6,8 @@
 #include <stdbool.h>
 
 // Code generator lifecycle functions
-CodeGenerator *codegen_create(const char *output_filename);
+CodeGenerator *codegen_create(const char *output_filename, KccTarget target);
 void codegen_destroy(CodeGenerator *codegen);
-
-// Select freestanding ELF asm output (no Mach-O directives, no leading
-// underscore on symbols) instead of the default host (macOS) asm.
-void codegen_set_bare_metal(CodeGenerator *codegen, bool bare_metal);
 
 // Main code generation functions
 bool codegen_generate(CodeGenerator *codegen, ASTNode *ast);
@@ -19,26 +15,11 @@ void codegen_emit(CodeGenerator *codegen, const char *format, ...);
 char *codegen_new_label(CodeGenerator *codegen);
 char *codegen_new_temp(CodeGenerator *codegen);
 
-// Code generation for different AST nodes
-void codegen_program(CodeGenerator *codegen, ASTNode *node);
-void codegen_function_declaration(CodeGenerator *codegen, ASTNode *node);
-void codegen_variable_declaration(CodeGenerator *codegen, ASTNode *node);
-void codegen_statement(CodeGenerator *codegen, ASTNode *node);
-void codegen_compound_statement(CodeGenerator *codegen, ASTNode *node);
-void codegen_expression_statement(CodeGenerator *codegen, ASTNode *node);
-void codegen_return_statement(CodeGenerator *codegen, ASTNode *node);
-void codegen_if_statement(CodeGenerator *codegen, ASTNode *node);
-void codegen_while_statement(CodeGenerator *codegen, ASTNode *node);
-void codegen_for_statement(CodeGenerator *codegen, ASTNode *node);
-void codegen_asm_statement(CodeGenerator *codegen, ASTNode *node);
-void codegen_expression(CodeGenerator *codegen, ASTNode *node);
-void codegen_binary_expression(CodeGenerator *codegen, ASTNode *node);
-void codegen_unary_expression(CodeGenerator *codegen, ASTNode *node);
-void codegen_call_expression(CodeGenerator *codegen, ASTNode *node);
-void codegen_identifier(CodeGenerator *codegen, ASTNode *node);
-void codegen_number(CodeGenerator *codegen, ASTNode *node);
-void codegen_string(CodeGenerator *codegen, ASTNode *node);
-void codegen_assignment(CodeGenerator *codegen, ASTNode *node);
+// The machine kcc itself was built for, used when no target is given
+KccTarget codegen_host_target(void);
+
+// Decodes the escapes in a string literal; returns the decoded length
+int codegen_decode_string(const char *text, char *out);
 
 // Array code generation functions
 void codegen_array_declaration(CodeGenerator *codegen, ASTNode *node);

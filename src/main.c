@@ -1,63 +1,40 @@
-// Standard C library includes - be very explicit
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
-#include <stdarg.h>
-#include <stdint.h>
-#include <ctype.h>
-#include <errno.h>
-#include <assert.h>
+#include <sys/wait.h>
 #include <unistd.h>
-
-extern FILE *stderr;
-extern FILE *stdout;
-extern FILE *stdin;
-extern size_t fread(void *restrict ptr, size_t size, size_t nitems, FILE *restrict stream);
-extern int fprintf(FILE *restrict stream, const char *restrict format, ...);
-extern int printf(const char *restrict format, ...);
-extern int fseek(FILE *stream, long offset, int whence);
-extern long ftell(FILE *stream);
-extern FILE *fopen(const char *restrict filename, const char *restrict mode);
-extern int fclose(FILE *stream);
-extern void *malloc(size_t size);
-extern void free(void *ptr);
-extern int strcmp(const char *s1, const char *s2);
 
 // Project-specific includes
 #include "kcc.h"
-#include "preprocessor.h"
-#include "symbol_table.h"
-#include "parser.h"
-#include "builtins.h"
-
-
-
-
-struct Parser *parser = NULL;
 
 void print_usage(const char *program_name) {
     printf("KCC - Kayte C Compiler v%s\n\n", KCC_VERSION);
     printf("Usage: %s [options] <input_file>\n\n", program_name);
     printf("Options:\n");
     printf("  -o <file>     Specify output file\n");
-    printf("  -v, --verbose Enable verbose output\n");
-    printf("  -d, --debug   Enable debug mode\n");
-    printf("  -O            Enable optimization\n");
-    printf("  -S            Keep assembly output\n");
+    printf("  -arch <cpu>   Generate code for arm64 or x86_64 (default: this machine)\n");
+    printf("  --target=<t>  arm64-macos, x86_64-macos, arm64-linux or x86_64-linux\n");
+    printf("  --bare-metal  Generate ELF assembly for no operating system; use with -S\n");
+    printf("  -I <dir>      Search a directory for include files\n");
+    printf("  -L <dir>      Search a directory for libraries\n");
+    printf("  -l <name>     Link with a library\n");
+    printf("  -c            Compile to an object file, don't link\n");
+    printf("  -S            Stop after generating assembly (<output>.s)\n");
     printf("  -E            Run preprocessor only\n");
     printf("  --no-preprocess Skip preprocessing step\n");
-    printf("  --bare-metal  Emit freestanding ELF asm (no Mach-O directives,\n");
-    printf("                no leading-underscore symbols) for cross-linking\n");
-    printf("                into a bare-metal target instead of running here\n");
+    printf("  -O            Accepted, but has no effect yet\n");
+    printf("  -v, --verbose Enable verbose output\n");
+    printf("  -d, --debug   Enable debug mode\n");
     printf("  -h, --help    Show this help message\n");
     printf("  --version     Show version information\n");
     printf("\nExamples:\n");
     printf("  %s hello.c\n", program_name);
     printf("  %s -o hello hello.c\n", program_name);
-    printf("  %s -v -O hello.c\n", program_name);
+    printf("  %s -arch x86_64 -o hello hello.c\n", program_name);
     printf("  %s -E macros.c > preprocessed.c\n", program_name);
-    printf("  %s --bare-metal -S hello.c\n", program_name);
+    printf("  %s -arch arm64 --bare-metal -S kernel.c\n", program_name);
 }
 
 void print_version(void) {
@@ -66,280 +43,203 @@ void print_version(void) {
     printf("This is free software; see the source for copying conditions.\n");
 }
 
-// Forward declarations
-void error_init(void);
-bool error_has_errors(void);
-int error_count(void);
-//struct Parser *parser = parser_create(debug_lexer);
+static const char *arch_name(KccTarget target) {
+    return target.arch == KCC_ARCH_ARM64 ? "arm64" : "x86_64";
+}
 
+static bool parse_arch(const char *name, KccArch *arch) {
+    if (strcmp(name, "arm64") == 0 || strcmp(name, "aarch64") == 0) {
+        *arch = KCC_ARCH_ARM64;
+    } else if (strcmp(name, "x86_64") == 0 || strcmp(name, "amd64") == 0 || strcmp(name, "intel") == 0) {
+        *arch = KCC_ARCH_X86_64;
+    } else {
+        fprintf(stderr, "Error: Unknown architecture '%s' (use arm64 or x86_64)\n", name);
+        return false;
+    }
+    return true;
+}
 
+// Parses "<arch>" or "<arch>-<platform>"
+static bool parse_target(const char *text, KccTarget *target) {
+    char arch[32];
+    const char *dash = strchr(text, '-');
+    size_t length = dash ? (size_t)(dash - text) : strlen(text);
+    if (length >= sizeof(arch)) length = sizeof(arch) - 1;
+    memcpy(arch, text, length);
+    arch[length] = '\0';
+    if (!parse_arch(arch, &target->arch)) return false;
+
+    if (!dash) return true;
+    if (strcmp(dash + 1, "macos") == 0) {
+        target->platform = KCC_PLATFORM_MACOS;
+    } else if (strcmp(dash + 1, "linux") == 0) {
+        target->platform = KCC_PLATFORM_LINUX;
+    } else {
+        fprintf(stderr, "Error: Unknown platform '%s' (use macos or linux)\n", dash + 1);
+        return false;
+    }
+    return true;
+}
+
+// Runs a program without going through a shell, so any file name is safe
+static bool run_command(char *const argv[], bool verbose) {
+    if (verbose) {
+        for (int i = 0; argv[i]; i++) printf("%s%s", i ? " " : "Running: ", argv[i]);
+        printf("\n");
+    }
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("Error: Cannot start a new process");
+        return false;
+    }
+    if (pid == 0) {
+        execvp(argv[0], argv);
+        fprintf(stderr, "Error: Cannot run %s: %s\n", argv[0], strerror(errno));
+        _exit(127);
+    }
+    int status;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static char *with_suffix(const char *path, const char *suffix) {
+    size_t size = strlen(path) + strlen(suffix) + 1;
+    char *result = malloc(size);
+    if (!result) error_fatal("Memory allocation failed");
+    snprintf(result, size, "%s%s", path, suffix);
+    return result;
+}
+
+// Assembles, and links unless -c was given. clang does both on macOS and can
+// do so for either CPU; on Linux the system compiler handles its own CPU.
+static bool assemble_and_link(const char *asm_file, const char *output, const CompilerOptions *opts) {
+    KccTarget host = codegen_host_target();
+    if (opts->target.platform != host.platform ||
+        (host.platform == KCC_PLATFORM_LINUX && opts->target.arch != host.arch)) {
+        fprintf(stderr, "Error: Only assembly can be generated for this target here; add -S\n");
+        return false;
+    }
+
+    char **argv = calloc((size_t)opts->link_arg_count + 10, sizeof(char *));
+    if (!argv) error_fatal("Memory allocation failed");
+    int count = 0;
+    argv[count++] = host.platform == KCC_PLATFORM_MACOS ? "clang" : "cc";
+    if (host.platform == KCC_PLATFORM_MACOS) {
+        argv[count++] = "-arch";
+        argv[count++] = (char *)arch_name(opts->target);
+    }
+    if (opts->compile_only) argv[count++] = "-c";
+    argv[count++] = (char *)asm_file;
+    argv[count++] = "-o";
+    argv[count++] = (char *)output;
+    if (!opts->compile_only) {
+        for (int i = 0; i < opts->link_arg_count; i++) argv[count++] = opts->link_args[i];
+    }
+    bool ok = run_command(argv, opts->verbose);
+    free(argv);
+    return ok;
+}
+
+static void debug_print_tokens(const char *source, const char *filename) {
+    Lexer *lexer = lexer_create(source, filename);
+    if (!lexer) return;
+    while (true) {
+        Token token = lexer_next_token(lexer);
+        printf("%d:%d %s '%s'\n", token.line, token.column,
+               token_type_to_string(token.type), token.value ? token.value : "");
+        free(token.value);
+        if (token.type == TOKEN_EOF) break;
+    }
+    lexer_destroy(lexer);
+}
 
 int compile_file(const char *input_file, const char *output_file, CompilerOptions *opts) {
+    int result = 1;
+    Preprocessor *preprocessor = NULL;
+    char *source = NULL;
+    Lexer *lexer = NULL;
+    Parser *parser = NULL;
+    ASTNode *ast = NULL;
+    CodeGenerator *codegen = NULL;
+    char *asm_file = NULL;
 
-    printf("DEBUG: Starting compilation of '%s'\n", input_file);
+    error_reset();
 
-    // Set default output file if not provided
-    const char *final_output = output_file ? output_file : "a.out";
-
-    // Check if file exists and is readable
-    FILE *test_file = fopen(input_file, "r");
-    if (!test_file) {
-        fprintf(stderr, "Error: Cannot open input file '%s'\n", input_file);
-        return 1;
+    if (opts->no_preprocess) {
+        source = read_file(input_file);
+    } else {
+        preprocessor = preprocessor_create();
+        if (!preprocessor) goto cleanup;
+        preprocessor_set_target(preprocessor, opts->target);
+        preprocessor->include_dirs = (const char **)opts->include_dirs;
+        preprocessor->include_dir_count = opts->include_dir_count;
+        source = preprocessor_process_file(preprocessor, input_file);
     }
-    fclose(test_file);
-    printf("DEBUG: File '%s' is readable\n", input_file);
-
-    // Read and preprocess
-    printf("DEBUG: Creating preprocessor...\n");
-    Preprocessor *preprocessor = preprocessor_create();
-    if (!preprocessor) {
-        fprintf(stderr, "Error: Failed to create preprocessor\n");
-        return 1;
+    if (!source) {
+        fprintf(stderr, "Error: Cannot preprocess '%s'\n", input_file);
+        goto cleanup;
     }
-    printf("DEBUG: Preprocessor created successfully\n");
-
-    printf("DEBUG: Processing file...\n");
-    char *preprocessed_source = preprocessor_process_file(preprocessor, input_file);
-    if (!preprocessed_source) {
-        fprintf(stderr, "Error: Preprocessing failed\n");
-        preprocessor_destroy(preprocessor);
-        return 1;
+    if (opts->preprocess_only) {
+        fputs(source, stdout);
+        result = 0;
+        goto cleanup;
     }
+    if (opts->debug) debug_print_tokens(source, input_file);
 
-    printf("DEBUG: Preprocessed source (first 500 chars):\n");
-    printf("%.500s\n", preprocessed_source);
-    printf("DEBUG: End of preprocessed source\n");
-
-    printf("DEBUG: Preprocessed source length: %zu\n", strlen(preprocessed_source));
-
-    // Create lexer
-    printf("DEBUG: Creating lexer...\n");
-    Lexer *lexer = lexer_create(preprocessed_source, input_file);
-    if (!lexer) {
-        fprintf(stderr, "Error: Failed to create lexer\n");
-        free(preprocessed_source);
-        preprocessor_destroy(preprocessor);
-        return 1;
-    }
-    printf("DEBUG: Lexer created successfully\n");
-
-    // Add this after creating the lexer in compile_file() function
-    printf("DEBUG: Lexer created successfully\n");
-
-    // Optional: Debug the first few tokens to see what the lexer is producing
-    if (opts && opts->debug) {
-        printf("DEBUG: First few tokens from lexer:\n");
-        Lexer *debug_lexer = lexer_create(preprocessed_source, input_file);
-        if (debug_lexer) {
-            for (int i = 0; i < 10; i++) {
-                Token tok = lexer_next_token(debug_lexer);
-                printf("Token %d: type=%d, value='%s', line=%d, col=%d\n",
-                       i, tok.type, tok.value ? tok.value : "(null)", tok.line, tok.column);
-                if (tok.type == TOKEN_EOF) break;
-            }
-            lexer_destroy(debug_lexer);
-            printf("DEBUG: Token debugging complete\n");
-        }
-    }
-
-    // Create parser
-    printf("DEBUG: Creating parser...\n");
-    Parser *parser = parser_create(lexer);
-    if (!parser) {
-        fprintf(stderr, "Error: Failed to create parser\n");
-        lexer_destroy(lexer);
-        free(preprocessed_source);
-        preprocessor_destroy(preprocessor);
-        return 1;
-    }
-    printf("DEBUG: Parser created successfully\n");
-
-    // Parse AST
-    printf("DEBUG: Parsing AST...\n");
-    ASTNode *ast = parser_parse_program(parser);
-    if (!ast) {
-        fprintf(stderr, "Error: Parsing failed\n");
-        parser_destroy(parser);
-        lexer_destroy(lexer);
-        free(preprocessed_source);
-        preprocessor_destroy(preprocessor);
-        return 1;
-    }
-
-    // Print AST if verbose
-    if (opts && opts->verbose) {
+    lexer = lexer_create(source, input_file);
+    parser = lexer ? parser_create(lexer) : NULL;
+    if (!parser) goto cleanup;
+    ast = parser_parse_program(parser);
+    if (ast && (opts->verbose || opts->debug)) {
         printf("AST:\n");
         ast_print(ast, 0);
     }
-
-    // Create temporary assembly file name
-    char *asm_file = malloc(strlen(final_output) + 16);
-    if (!asm_file) {
-        fprintf(stderr, "Error: Memory allocation failed\n");
-        ast_destroy(ast);
-        parser_destroy(parser);
-        lexer_destroy(lexer);
-        free(preprocessed_source);
-        preprocessor_destroy(preprocessor);
-        return 1;
+    if (!ast || error_has_errors()) {
+        fprintf(stderr, "Error: %s has syntax errors\n", input_file);
+        goto cleanup;
     }
-    snprintf(asm_file, strlen(final_output) + 16, "%s.s", final_output);
 
-    // Generate assembly code
-    printf("DEBUG: Generating assembly code to '%s'...\n", asm_file);
-    CodeGenerator *codegen = codegen_create(asm_file);
+    asm_file = with_suffix(output_file, ".s");
+    codegen = codegen_create(asm_file, opts->target);
     if (!codegen) {
-        fprintf(stderr, "Error: Failed to create code generator for '%s'\n", asm_file);
-        free(asm_file);
-        ast_destroy(ast);
-        parser_destroy(parser);
-        lexer_destroy(lexer);
-        free(preprocessed_source);
-        preprocessor_destroy(preprocessor);
-        return 1;
+        fprintf(stderr, "Error: Cannot write '%s'\n", asm_file);
+        goto cleanup;
     }
-    codegen_set_bare_metal(codegen, opts && opts->bare_metal);
-
-    if (!codegen_generate(codegen, ast)) {
-        fprintf(stderr, "Error: Code generation failed\n");
-        codegen_destroy(codegen);
-        free(asm_file);
-        ast_destroy(ast);
-        parser_destroy(parser);
-        lexer_destroy(lexer);
-        free(preprocessed_source);
-        preprocessor_destroy(preprocessor);
-        return 1;
-    }
-
-    printf("DEBUG: Assembly code generation completed\n");
+    bool generated = codegen_generate(codegen, ast);
     codegen_destroy(codegen);
+    if (!generated) {
+        fprintf(stderr, "Error: Cannot generate code for %s\n", input_file);
+        remove(asm_file);
+        goto cleanup;
+    }
 
-    // Stop here if user only wants assembly
-    if (opts && opts->keep_asm) {
+    if (opts->keep_asm) {
         printf("Assembly file generated: %s\n", asm_file);
-        free(asm_file);
-        ast_destroy(ast);
-        parser_destroy(parser);
-        lexer_destroy(lexer);
-        free(preprocessed_source);
-        preprocessor_destroy(preprocessor);
-        return 0;
+        result = 0;
+        goto cleanup;
     }
 
-    // Now assemble and link to create executable
-    printf("DEBUG: Assembling and linking to create '%s'...\n", final_output);
-
-    // Create object file name
-    char *obj_file = malloc(strlen(final_output) + 16);
-    if (!obj_file) {
-        fprintf(stderr, "Error: Memory allocation failed for object file name\n");
-        remove(asm_file);
-        free(asm_file);
-        ast_destroy(ast);
-        parser_destroy(parser);
-        lexer_destroy(lexer);
-        free(preprocessed_source);
-        preprocessor_destroy(preprocessor);
-        return 1;
+    bool built = assemble_and_link(asm_file, output_file, opts);
+    remove(asm_file);
+    if (!built) {
+        fprintf(stderr, "Error: %s '%s' failed\n", opts->compile_only ? "Assembling" : "Linking", output_file);
+        goto cleanup;
     }
-    snprintf(obj_file, strlen(final_output) + 16, "%s.o", final_output);
+    printf("Compilation successful: %s -> %s (%s)\n", input_file, output_file, arch_name(opts->target));
+    result = 0;
 
-    // Step 1: Assemble (.s -> .o) - Use clang for macOS compatibility
-    char *as_cmd = malloc(strlen(asm_file) + strlen(obj_file) + 64);
-    if (!as_cmd) {
-        fprintf(stderr, "Error: Memory allocation failed for assembler command\n");
-        remove(asm_file);
-        free(obj_file);
-        free(asm_file);
-        ast_destroy(ast);
-        parser_destroy(parser);
-        lexer_destroy(lexer);
-        free(preprocessed_source);
-        preprocessor_destroy(preprocessor);
-        return 1;
-    }
-
-    // Use clang as assembler for better macOS compatibility
-    snprintf(as_cmd, strlen(asm_file) + strlen(obj_file) + 64,
-             "clang -c '%s' -o '%s'", asm_file, obj_file);
-
-    printf("DEBUG: Running assembler: %s\n", as_cmd);
-    int as_result = system(as_cmd);
-    free(as_cmd);
-
-    if (as_result != 0) {
-        fprintf(stderr, "Error: Assembly failed (assembler returned %d)\n", as_result);
-        remove(asm_file);
-        free(obj_file);
-        free(asm_file);
-        ast_destroy(ast);
-        parser_destroy(parser);
-        lexer_destroy(lexer);
-        free(preprocessed_source);
-        preprocessor_destroy(preprocessor);
-        return 1;
-    }
-
-    // Step 2: Link (.o -> executable) - Use clang as linker for macOS
-    char *ld_cmd = malloc(strlen(obj_file) + strlen(final_output) + 128);
-    if (!ld_cmd) {
-        fprintf(stderr, "Error: Memory allocation failed for linker command\n");
-        remove(obj_file);
-        remove(asm_file);
-        free(obj_file);
-        free(asm_file);
-        ast_destroy(ast);
-        parser_destroy(parser);
-        lexer_destroy(lexer);
-        free(preprocessed_source);
-        preprocessor_destroy(preprocessor);
-        return 1;
-    }
-
-    // Use clang as linker with proper entry point for macOS
-    snprintf(ld_cmd, strlen(obj_file) + strlen(final_output) + 128,
-             "clang '%s' -o '%s' -Wl,-e,_main -nostartfiles", obj_file, final_output);
-
-    printf("DEBUG: Running linker: %s\n", ld_cmd);
-    int ld_result = system(ld_cmd);
-    free(ld_cmd);
-
-    if (ld_result != 0) {
-        fprintf(stderr, "Error: Linking failed (linker returned %d)\n", ld_result);
-        remove(obj_file);
-        remove(asm_file);
-        free(obj_file);
-        free(asm_file);
-        ast_destroy(ast);
-        parser_destroy(parser);
-        lexer_destroy(lexer);
-        free(preprocessed_source);
-        preprocessor_destroy(preprocessor);
-        return 1;
-    }
-
-    // Clean up temporary files (unless user wants to keep them)
-    if (!opts || !opts->keep_asm) {
-        remove(asm_file);
-        remove(obj_file);
-    }
-
-    printf("Compilation successful: %s -> %s\n", input_file, final_output);
-
-    // Cleanup
-    free(obj_file);
+cleanup:
     free(asm_file);
     ast_destroy(ast);
     parser_destroy(parser);
     lexer_destroy(lexer);
-    free(preprocessed_source);
+    free(source);
     preprocessor_destroy(preprocessor);
-
-    return 0;
+    return result;
 }
-
 
 int main(int argc, char *argv[]) {
     if (argc < 2) {
@@ -348,47 +248,54 @@ int main(int argc, char *argv[]) {
     }
 
     CompilerOptions opts = {0};
-    opts.input_file = NULL;
-    opts.output_file = "a.out";
-    opts.verbose = false;
-    opts.debug = false;
-    opts.optimize = false;
-    opts.keep_asm = false;
-    opts.no_preprocess = false;
-    opts.preprocess_only = false;
-    opts.bare_metal = false;
+    opts.target = codegen_host_target();
+    // Neither list can be longer than the command line
+    opts.include_dirs = calloc((size_t)argc, sizeof(char *));
+    opts.link_args = calloc((size_t)argc, sizeof(char *));
+    if (!opts.include_dirs || !opts.link_args) error_fatal("Memory allocation failed");
 
-    // Parse command line arguments
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+        const char *arg = argv[i];
+        bool has_value = i + 1 < argc;
+        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
             print_usage(argv[0]);
             return 0;
-        } else if (strcmp(argv[i], "--version") == 0) {
+        } else if (strcmp(arg, "--version") == 0) {
             print_version();
             return 0;
-        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
+        } else if (strcmp(arg, "-v") == 0 || strcmp(arg, "--verbose") == 0) {
             opts.verbose = true;
-        } else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--debug") == 0) {
+        } else if (strcmp(arg, "-d") == 0 || strcmp(arg, "--debug") == 0) {
             opts.debug = true;
-        } else if (strcmp(argv[i], "-O") == 0) {
+        } else if (strcmp(arg, "-O") == 0) {
             opts.optimize = true;
-        } else if (strcmp(argv[i], "-S") == 0) {
+        } else if (strcmp(arg, "-S") == 0) {
             opts.keep_asm = true;
-        } else if (strcmp(argv[i], "-E") == 0) {
+        } else if (strcmp(arg, "-c") == 0) {
+            opts.compile_only = true;
+        } else if (strcmp(arg, "-E") == 0) {
             opts.preprocess_only = true;
-        } else if (strcmp(argv[i], "--no-preprocess") == 0) {
-            opts.no_preprocess = true;
-        } else if (strcmp(argv[i], "--bare-metal") == 0) {
+        } else if (strcmp(arg, "--bare-metal") == 0) {
             opts.bare_metal = true;
-        } else if (strcmp(argv[i], "-o") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "Error: -o requires an output filename\n");
+        } else if (strcmp(arg, "--no-preprocess") == 0) {
+            opts.no_preprocess = true;
+        } else if (strncmp(arg, "--target=", 9) == 0) {
+            if (!parse_target(arg + 9, &opts.target)) return 1;
+        } else if (strncmp(arg, "-I", 2) == 0 && (arg[2] || has_value)) {
+            opts.include_dirs[opts.include_dir_count++] = arg[2] ? argv[i] + 2 : argv[++i];
+        } else if ((strncmp(arg, "-L", 2) == 0 || strncmp(arg, "-l", 2) == 0) && (arg[2] || has_value)) {
+            opts.link_args[opts.link_arg_count++] = argv[i];
+            if (!arg[2]) opts.link_args[opts.link_arg_count++] = argv[++i];
+        } else if (strcmp(arg, "-arch") == 0 || strcmp(arg, "-o") == 0) {
+            if (!has_value) {
+                fprintf(stderr, "Error: %s requires a value\n", arg);
                 return 1;
             }
-            opts.output_file = argv[++i];
-        }
-        else if (argv[i][0] == '-') {
-            fprintf(stderr, "Error: Unknown option '%s'\n", argv[i]);
+            i++;
+            if (strcmp(arg, "-o") == 0) opts.output_file = argv[i];
+            else if (!parse_arch(argv[i], &opts.target.arch)) return 1;
+        } else if (arg[0] == '-') {
+            fprintf(stderr, "Error: Unknown option '%s'\n", arg);
             print_usage(argv[0]);
             return 1;
         } else {
@@ -405,6 +312,11 @@ int main(int argc, char *argv[]) {
         print_usage(argv[0]);
         return 1;
     }
+    if (opts.bare_metal) opts.target.platform = KCC_PLATFORM_NONE;
+    if (!opts.output_file) opts.output_file = opts.compile_only ? "a.o" : "a.out";
 
-    return compile_file(opts.input_file, opts.output_file, &opts);
+    int result = compile_file(opts.input_file, opts.output_file, &opts);
+    free(opts.include_dirs);
+    free(opts.link_args);
+    return result;
 }

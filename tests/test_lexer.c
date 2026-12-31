@@ -15,9 +15,11 @@ void test_parser(void) {
     assert(ast->data.program.declaration_count == 1);
     
     ASTNode *func = ast->data.program.declarations[0];
-    assert(func->type == AST_FUNCTION_CALL);
+    assert(func->type == AST_FUNCTION_DECLARATION);
     assert(strcmp(func->data.function_decl.name, "main") == 0);
     assert(func->data.function_decl.return_type == TYPE_INT);
+    assert(func->data.function_decl.body != NULL);
+    assert(func->data.function_decl.body->data.compound_stmt.statement_count == 1);
     
     ast_destroy(ast);
     parser_destroy(parser);

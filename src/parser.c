@@ -2,6 +2,98 @@
 #include "kcc.h"
 #include "parser.h"
 
+#include <errno.h>
+#include <limits.h>
+
+ASTNode *parser_parse_array_literal(Parser *parser);
+ASTNode *parser_parse_address_of(Parser *parser);
+ASTNode *parser_parse_pointer_dereference(Parser *parser);
+ASTNode *parser_parse_primary_expression_with_arrays(Parser *parser);
+static ASTNode *parser_create_assignment(ASTNode *target, TokenType op, ASTNode *value, bool is_postfix);
+
+// Words that are C keywords but that kcc does not handle yet. Without this
+// check they would be read as ordinary names.
+static bool parser_reject_reserved(Parser *parser) {
+    static const char *reserved[] = {
+        "auto", "case", "default", "do", "double", "float", "goto",
+        "inline", "register", "restrict", "short", "signed", "switch", "unsigned", NULL
+    };
+    if (parser->current_token.type != TOKEN_IDENTIFIER) return false;
+    for (int i = 0; reserved[i]; i++) {
+        if (strcmp(parser->current_token.value, reserved[i]) == 0) {
+            error_syntax(parser->current_token.line, parser->current_token.column,
+                         "'%s' is not supported", reserved[i]);
+            return true;
+        }
+    }
+    return false;
+}
+
+static int parser_parse_stars(Parser *parser) {
+    int depth = 0;
+    while (parser_match(parser, TOKEN_MULTIPLY)) {
+        parser_advance(parser);
+        parser_parse_type_qualifiers(parser);
+        depth++;
+    }
+    return depth;
+}
+
+// Parses what follows the type in a variable declaration: stars, the name,
+// [size] and the initializer. Stops at the ',' or ';'.
+static ASTNode *parser_parse_declarator(Parser *parser, DataType type, TypeQualifier qualifiers) {
+    int depth = parser_parse_stars(parser);
+    if (!parser_match(parser, TOKEN_IDENTIFIER)) {
+        error_syntax(parser->current_token.line, parser->current_token.column,
+                     "Expected a name in declaration, got %s",
+                     token_type_to_string(parser->current_token.type));
+        return NULL;
+    }
+    parser_reject_reserved(parser);
+
+    ASTNode *node = parser_create_variable_declaration_with_qualifiers(
+        type, parser->current_token.value, qualifiers);
+    node->line = parser->current_token.line;
+    node->column = parser->current_token.column;
+    node->pointer_depth = depth;
+    parser_advance(parser);
+
+    if (parser_match(parser, TOKEN_LBRACKET)) {
+        parser_advance(parser);
+        node->is_array = true;
+        if (!parser_match(parser, TOKEN_RBRACKET)) {
+            ASTNode *size = parser_parse_expression(parser);
+            if (size && size->type == AST_NUMBER_LITERAL && size->data.number.value > 0) {
+                node->array_size = size->data.number.value;
+            } else {
+                error_syntax(node->line, node->column, "The size of an array must be a positive number");
+            }
+            ast_destroy(size);
+        }
+        parser_expect(parser, TOKEN_RBRACKET);
+        if (parser_match(parser, TOKEN_LBRACKET)) {
+            error_syntax(parser->current_token.line, parser->current_token.column,
+                         "Multi-dimensional arrays are not supported");
+        }
+    }
+
+    if (parser_match(parser, TOKEN_ASSIGN)) {
+        parser_advance(parser);
+        node->data.var_decl.initializer = parser_match(parser, TOKEN_LBRACE)
+            ? parser_parse_array_literal(parser) : parser_parse_expression(parser);
+    }
+    return node;
+}
+
+// Parses "type [stars]" in a cast or sizeof; the current token is the type.
+static DataType parser_parse_type_name(Parser *parser, int *depth) {
+    parser_parse_type_qualifiers(parser);
+    DataType type = parser_parse_type_specifier(parser);
+    parser_parse_type_qualifiers(parser);
+    *depth = parser_parse_stars(parser);
+    return type;
+}
+
 Parser *parser_create(Lexer *lexer) {
     Parser *parser = malloc(sizeof(Parser));
     if (!parser) {
@@ -46,7 +138,7 @@ bool parser_expect(Parser *parser, TokenType type) {
 }
 
 bool parser_is_type_specifier(TokenType type) {
-    return type == TOKEN_INT || type == TOKEN_CHAR_KW || type == TOKEN_VOID ||
+    return type == TOKEN_INT || type == TOKEN_LONG || type == TOKEN_CHAR_KW || type == TOKEN_VOID ||
            type == TOKEN_FLOAT || type == TOKEN_DOUBLE ||
            // Objective-C types
            type == TOKEN_ID || type == TOKEN_CLASS_KW || type == TOKEN_SEL ||
@@ -63,9 +155,14 @@ bool parser_is_objc_directive(TokenType type) {
 }
 
 DataType parser_parse_type_specifier(Parser *parser) {
-    DataType type = token_to_data_type(parser->current_token.type);
+    DataType type = token_type_to_data_type(parser->current_token.type);
     if (type != TYPE_UNKNOWN) {
         parser_advance(parser);
+        // "long int", "long long" and "long long int" are all 64-bit here
+        while (type == TYPE_LONG &&
+               (parser_match(parser, TOKEN_LONG) || parser_match(parser, TOKEN_INT))) {
+            parser_advance(parser);
+        }
         return type;
     }
 
@@ -78,6 +175,7 @@ DataType parser_parse_type_specifier(Parser *parser) {
 DataType token_type_to_data_type(TokenType type) {
     switch (type) {
     case TOKEN_INT:         return TYPE_INT;
+    case TOKEN_LONG:        return TYPE_LONG;
     case TOKEN_CHAR_KW:     return TYPE_CHAR;
     case TOKEN_VOID:        return TYPE_VOID;
     case TOKEN_FLOAT:       return TYPE_FLOAT;
@@ -134,13 +232,20 @@ ASTNode *parser_parse_program(Parser *parser) {
         }
 
         ASTNode *declaration = NULL;
+        int errors_before = error_count();
 
         // Check for Objective-C directives first
         if (parser_is_objc_directive(parser->current_token.type)) {
             parser->objc_mode = true;
             declaration = parser_parse_objc_declaration(parser);
         } else {
-            declaration = parser_parse_declaration_extended(parser);        }
+            declaration = parser_parse_declaration_extended(parser);
+            if (!declaration && error_count() == errors_before) {
+                error_syntax(parser->current_token.line, parser->current_token.column,
+                             "Expected a declaration, got %s",
+                             token_type_to_string(parser->current_token.type));
+            }
+        }
 
         if (declaration) {
             ast_add_declaration(program, declaration);
@@ -181,63 +286,55 @@ ASTNode *parser_parse_program(Parser *parser) {
 }
 
 ASTNode *parser_parse_declaration(Parser *parser) {
-    // Parse type qualifiers first
+    bool is_static = false, is_extern = false;
+    while (parser_match(parser, TOKEN_STATIC) || parser_match(parser, TOKEN_EXTERN)) {
+        if (parser_match(parser, TOKEN_STATIC)) is_static = true;
+        else is_extern = true;
+        parser_advance(parser);
+    }
     TypeQualifier qualifiers = parser_parse_type_qualifiers(parser);
 
-    // Parse type specifier (int, char, etc.)
     if (!parser_is_type_specifier(parser->current_token.type)) {
+        parser_reject_reserved(parser);
         return NULL;
     }
+    DataType data_type = parser_parse_type_specifier(parser);
 
-    TokenType type_token = parser->current_token.type;
-    DataType data_type = token_type_to_data_type(type_token);
-    parser_advance(parser);
+    // Qualifiers may follow the type too ("int const x")
+    qualifiers |= parser_parse_type_qualifiers(parser);
 
-    // Parse qualifiers after type too (for "int const x" style)
-    TypeQualifier post_qualifiers = parser_parse_type_qualifiers(parser);
-    qualifiers |= post_qualifiers;
+    // The stars belong to the declarator, but a function needs them as well,
+    // so parse them here and hand them on.
+    int depth = parser_parse_stars(parser);
 
-    // Parse identifier
-    if (parser->current_token.type != TOKEN_IDENTIFIER) {
-        return NULL;
-    }
-
-    char *name = strdup(parser->current_token.value);
-    parser_advance(parser);
-
-    // Check what comes after the identifier
-    if (parser->current_token.type == TOKEN_LPAREN) {
-        // This is a function (declaration or definition)
-        ASTNode *result = parser_parse_function(parser, data_type, name);
-        free(name);
-        return result;
-    } else if (parser->current_token.type == TOKEN_SEMICOLON) {
-        // This is a variable declaration
-        parser_advance(parser); // consume semicolon
-        ASTNode *result = parser_create_variable_declaration_with_qualifiers(
-            data_type, name, qualifiers
-        );
-        free(name);
-        return result;
-    } else if (parser->current_token.type == TOKEN_ASSIGN) {
-        // Variable declaration with initialization
+    if (parser_match(parser, TOKEN_IDENTIFIER) && parser->peek_token.type == TOKEN_LPAREN) {
+        char *name = strdup(parser->current_token.value);
+        int line = parser->current_token.line, column = parser->current_token.column;
         parser_advance(parser);
-        ASTNode *initializer = parser_parse_expression(parser);
-        parser_expect(parser, TOKEN_SEMICOLON);
-
-        ASTNode *result = parser_create_variable_declaration_with_qualifiers(
-            data_type, name, qualifiers
-        );
-        if (result) {
-            result->data.var_decl.initializer = initializer;
+        ASTNode *func = parser_parse_function(parser, data_type, name);
+        if (func) {
+            func->pointer_depth = depth;
+            func->is_static = is_static;
+            func->line = line;
+            func->column = column;
         }
         free(name);
-        return result;
-    } else {
-        // Handle error gracefully
-        free(name);
-        return NULL;
+        return func;
     }
+
+    ASTNode *var = parser_parse_declarator(parser, data_type, qualifiers);
+    if (!var) return NULL;
+    var->pointer_depth += depth;
+    var->is_static = is_static;
+    if (is_extern) {
+        error_syntax(var->line, var->column, "extern variables are not supported");
+    }
+    if (parser_match(parser, TOKEN_COMMA)) {
+        error_syntax(parser->current_token.line, parser->current_token.column,
+                     "Declare one global variable per statement");
+    }
+    parser_expect(parser, TOKEN_SEMICOLON);
+    return var;
 }
 
 // Helper function to create variable declaration with qualifiers
@@ -701,13 +798,36 @@ ASTNode *parser_parse_primary_expression(Parser *parser) {
 
     switch (parser->current_token.type) {
         case TOKEN_NUMBER: {
-            int value = atoi(parser->current_token.value);
-            primary = ast_create_number(value);
+            char *end;
+            errno = 0;
+            long value = strtol(parser->current_token.value, &end, 0);
+            if (*end != '\0') {
+                error_syntax(parser->current_token.line, parser->current_token.column,
+                             "Unsupported number '%s'", parser->current_token.value);
+            } else if (errno || value > INT_MAX) {
+                error_syntax(parser->current_token.line, parser->current_token.column,
+                             "Number '%s' does not fit in an int", parser->current_token.value);
+            }
+            primary = ast_create_number((int)value);
             parser_advance(parser);
             break;
         }
         case TOKEN_STRING: {
-            primary = ast_create_string(parser->current_token.value);
+            // Adjacent literals are joined
+            char *text = strdup(parser->current_token.value);
+            parser_advance(parser);
+            while (parser_match(parser, TOKEN_STRING)) {
+                size_t size = strlen(text) + strlen(parser->current_token.value) + 1;
+                text = realloc(text, size);
+                strcat(text, parser->current_token.value);
+                parser_advance(parser);
+            }
+            primary = ast_create_string(text);
+            free(text);
+            break;
+        }
+        case TOKEN_CHAR: {
+            primary = ast_create_number(parser->current_token.literal.int_value);
             parser_advance(parser);
             break;
         }
@@ -742,7 +862,10 @@ ASTNode *parser_parse_primary_expression(Parser *parser) {
             break;
         }
         case TOKEN_IDENTIFIER: {
+            parser_reject_reserved(parser);
             primary = ast_create_identifier(parser->current_token.value);
+            primary->line = parser->current_token.line;
+            primary->column = parser->current_token.column;
             parser_advance(parser);
             break;
         }
@@ -871,50 +994,64 @@ ASTNode *parser_parse_property_access(Parser *parser, ASTNode *object) {
 // Rest of the original parser functions remain the same...
 
 ASTNode *parser_parse_function(Parser *parser, DataType return_type, char *name) {
-    // Expect '('
-    if (parser->current_token.type != TOKEN_LPAREN) {
-        return NULL;
-    }
-    parser_advance(parser);
+    if (!parser_expect(parser, TOKEN_LPAREN)) return NULL;
 
-    // Parse parameters (for now, just handle empty parameter list)
-    if (parser->current_token.type != TOKEN_RPAREN) {
-        // Skip parameters for now - advance until we find ')'
-        while (parser->current_token.type != TOKEN_RPAREN &&
-               parser->current_token.type != TOKEN_EOF) {
+    ASTNode *func = parser_create_function_declaration(return_type, name);
+    if (!func) return NULL;
+
+    // "(void)" and "()" both mean no parameters
+    if (parser_match(parser, TOKEN_VOID) && parser->peek_token.type == TOKEN_RPAREN) {
+        parser_advance(parser);
+    }
+
+    while (!parser_match(parser, TOKEN_RPAREN) && !parser_match(parser, TOKEN_EOF)) {
+        if (parser_match(parser, TOKEN_DOT)) {
+            for (int i = 0; i < 3; i++) parser_expect(parser, TOKEN_DOT);
+            func->is_variadic = true;
+            break;
+        }
+
+        parser_parse_type_qualifiers(parser);
+        if (!parser_is_type_specifier(parser->current_token.type)) {
+            if (!parser_reject_reserved(parser)) {
+                error_syntax(parser->current_token.line, parser->current_token.column,
+                             "Expected a parameter type, got %s",
+                             token_type_to_string(parser->current_token.type));
+            }
+            // Skip to the end of the list
+            while (!parser_match(parser, TOKEN_RPAREN) && !parser_match(parser, TOKEN_EOF)) {
+                parser_advance(parser);
+            }
+            break;
+        }
+        int depth;
+        DataType type = parser_parse_type_name(parser, &depth);
+        ASTNode *param = ast_create_parameter(type, NULL);
+        if (parser_match(parser, TOKEN_IDENTIFIER)) {
+            param->data.parameter.name = strdup(parser->current_token.value);
             parser_advance(parser);
         }
-    }
+        if (parser_match(parser, TOKEN_LBRACKET)) {
+            // An array parameter is a pointer; its size has no effect
+            parser_advance(parser);
+            if (!parser_match(parser, TOKEN_RBRACKET)) ast_destroy(parser_parse_expression(parser));
+            parser_expect(parser, TOKEN_RBRACKET);
+            depth++;
+        }
+        param->pointer_depth = depth;
+        ast_add_parameter(func, param);
 
-    if (parser->current_token.type == TOKEN_RPAREN) {
-        parser_advance(parser); // consume ')'
-    }
-
-    // Check if this is a declaration or definition
-    if (parser->current_token.type == TOKEN_SEMICOLON) {
-        // Function declaration: int func();
+        if (!parser_match(parser, TOKEN_COMMA)) break;
         parser_advance(parser);
-        return parser_create_function_declaration(return_type, name);
-    } else if (parser->current_token.type == TOKEN_LBRACE) {
-        // Function definition: int func() { ... }
-        return parser_parse_function_definition(parser, return_type, name);
+    }
+    parser_expect(parser, TOKEN_RPAREN);
+
+    if (parser_match(parser, TOKEN_LBRACE)) {
+        func->data.function_decl.body = parser_parse_compound_statement(parser);
     } else {
-        return NULL;
+        parser_expect(parser, TOKEN_SEMICOLON);
     }
-}
-
-ASTNode *parser_parse_function_definition(Parser *parser, DataType return_type, char *name) {
-    // Parse the function body
-    ASTNode *body = parser_parse_compound_statement(parser);
-    if (!body) {
-        return NULL;
-    }
-
-    // Create a function declaration node with the real, parsed body - a
-    // function definition without its body attached means codegen has
-    // nothing to walk, and silently emits an empty stub for every
-    // function regardless of what it actually contains.
-    return ast_create_function_decl(return_type, name, NULL, body);
+    return func;
 }
 
 // Helper function to create function declaration
@@ -946,6 +1083,9 @@ ASTNode *parser_parse_variable_declaration(Parser *parser, DataType var_type) {
 
 ASTNode *parser_parse_statement(Parser *parser) {
     switch (parser->current_token.type) {
+        case TOKEN_SEMICOLON:
+            parser_advance(parser);
+            return ast_create_compound_stmt();
         case TOKEN_LBRACE:
             return parser_parse_compound_statement(parser);
         case TOKEN_RETURN:
@@ -1077,35 +1217,26 @@ ASTNode *parser_parse_compound_statement(Parser *parser) {
         if (parser_is_type_qualifier(parser->current_token.type) ||
             parser_is_type_specifier(parser->current_token.type)) {
 
-            // Parse qualifiers
             TypeQualifier qualifiers = parser_parse_type_qualifiers(parser);
-
-            // Parse type
             DataType var_type = parser_parse_type_specifier(parser);
+            qualifiers |= parser_parse_type_qualifiers(parser);
 
-            // Parse qualifiers after type
-            TypeQualifier post_qualifiers = parser_parse_type_qualifiers(parser);
-            qualifiers |= post_qualifiers;
-
-            if (parser_match(parser, TOKEN_IDENTIFIER)) {
-                char *var_name = strdup(parser->current_token.value);
+            while (true) {
+                ASTNode *var = parser_parse_declarator(parser, var_type, qualifiers);
+                if (!var) break;
+                ast_add_statement(compound, var);
+                if (!parser_match(parser, TOKEN_COMMA)) break;
                 parser_advance(parser);
-
-                ASTNode *var_decl = parser_parse_variable_declaration(parser, var_type);
-                if (var_decl) {
-                    free(var_decl->data.var_decl.name);
-                    var_decl->data.var_decl.name = var_name;
-                    var_decl->data.var_decl.qualifiers = qualifiers;
-                    var_decl->data.var_decl.is_const = (qualifiers & QUAL_CONST) != 0;
-                    var_decl->data.var_decl.is_volatile = (qualifiers & QUAL_VOLATILE) != 0;
-                    stmt = var_decl;
-                } else {
-                    free(var_name);
-                }
             }
-            } else {
-                stmt = parser_parse_statement(parser);
-            }
+            parser_expect(parser, TOKEN_SEMICOLON);
+        } else if (parser_match(parser, TOKEN_STATIC) || parser_match(parser, TOKEN_EXTERN)) {
+            error_syntax(parser->current_token.line, parser->current_token.column,
+                         "'%s' is not supported inside a function",
+                         token_type_to_string(parser->current_token.type));
+            parser_advance(parser);
+        } else {
+            stmt = parser_parse_statement(parser);
+        }
 
         if (stmt) {
             ast_add_statement(compound, stmt);
@@ -1160,6 +1291,65 @@ ASTNode *parser_parse_expression(Parser *parser) {
     return parser_parse_assignment_expression(parser);
 }
 
+// Builds target = value, or target op= value when op is not TOKEN_UNKNOWN
+static ASTNode *parser_create_assignment(ASTNode *target, TokenType op, ASTNode *value, bool is_postfix) {
+    if (!target || (target->type != AST_IDENTIFIER && target->type != AST_ARRAY_ACCESS &&
+                    target->type != AST_POINTER_DEREFERENCE)) {
+        error_syntax(target ? target->line : 0, target ? target->column : 0,
+                     "Invalid left-hand side in assignment");
+        ast_destroy(target);
+        ast_destroy(value);
+        return NULL;
+    }
+    ASTNode *node = ast_create_assignment(
+        target->type == AST_IDENTIFIER ? target->data.identifier.name : "", value);
+    node->line = target->line;
+    node->column = target->column;
+    node->data.assignment.target = target;
+    node->data.assignment.op = op;
+    node->data.assignment.is_postfix = is_postfix;
+    return node;
+}
+
+static ASTNode *parser_parse_shift_expression(Parser *parser) {
+    ASTNode *left = parser_parse_additive_expression(parser);
+
+    while (parser_match(parser, TOKEN_LEFT_SHIFT) || parser_match(parser, TOKEN_RIGHT_SHIFT)) {
+        TokenType op = parser->current_token.type;
+        parser_advance(parser);
+        ASTNode *right = parser_parse_additive_expression(parser);
+        left = ast_create_binary_expr(op, left, right);
+    }
+
+    return left;
+}
+
+// Bitwise operators, loosest first: | then ^ then &
+static ASTNode *parser_parse_bitwise_expression(Parser *parser, int level) {
+    static const TokenType ops[] = {TOKEN_PIPE, TOKEN_BITWISE_XOR, TOKEN_AMPERSAND};
+    if (level == 3) return parser_parse_equality_expression(parser);
+
+    ASTNode *left = parser_parse_bitwise_expression(parser, level + 1);
+    while (parser_match(parser, ops[level])) {
+        parser_advance(parser);
+        ASTNode *right = parser_parse_bitwise_expression(parser, level + 1);
+        left = ast_create_binary_expr(ops[level], left, right);
+    }
+
+    return left;
+}
+
+static ASTNode *parser_parse_conditional_expression(Parser *parser) {
+    ASTNode *condition = parser_parse_logical_or_expression(parser);
+    if (!parser_match(parser, TOKEN_QUESTION)) return condition;
+
+    parser_advance(parser);
+    ASTNode *then_expr = parser_parse_expression(parser);
+    parser_expect(parser, TOKEN_COLON);
+    ASTNode *else_expr = parser_parse_conditional_expression(parser);
+    return ast_create_ternary(condition, then_expr, else_expr);
+}
+
 ASTNode *parser_parse_logical_or_expression(Parser *parser) {
     ASTNode *left = parser_parse_logical_and_expression(parser);
 
@@ -1174,12 +1364,12 @@ ASTNode *parser_parse_logical_or_expression(Parser *parser) {
 }
 
 ASTNode *parser_parse_logical_and_expression(Parser *parser) {
-    ASTNode *left = parser_parse_equality_expression(parser);
+    ASTNode *left = parser_parse_bitwise_expression(parser, 0);
 
     while (parser_match(parser, TOKEN_AND)) {
         TokenType op = parser->current_token.type;
         parser_advance(parser);
-        ASTNode *right = parser_parse_equality_expression(parser);
+        ASTNode *right = parser_parse_bitwise_expression(parser, 0);
         left = ast_create_binary_expr(op, left, right);
     }
 
@@ -1200,13 +1390,13 @@ ASTNode *parser_parse_equality_expression(Parser *parser) {
 }
 
 ASTNode *parser_parse_relational_expression(Parser *parser) {
-    ASTNode *left = parser_parse_additive_expression(parser);
+    ASTNode *left = parser_parse_shift_expression(parser);
 
     while (parser_match(parser, TOKEN_LESS) || parser_match(parser, TOKEN_LESS_EQUAL) ||
            parser_match(parser, TOKEN_GREATER) || parser_match(parser, TOKEN_GREATER_EQUAL)) {
         TokenType op = parser->current_token.type;
         parser_advance(parser);
-        ASTNode *right = parser_parse_additive_expression(parser);
+        ASTNode *right = parser_parse_shift_expression(parser);
         left = ast_create_binary_expr(op, left, right);
     }
 
@@ -1539,38 +1729,21 @@ ASTNode *parser_parse_declaration_extended(Parser *parser) {
 // Add these missing functions to your parser.c file
 
 ASTNode *parser_parse_assignment_expression(Parser *parser) {
-    ASTNode *left = parser_parse_logical_or_expression(parser);
+    ASTNode *left = parser_parse_conditional_expression(parser);
 
-    if (parser_match(parser, TOKEN_ASSIGN)) {
-        parser_advance(parser);
-        ASTNode *right = parser_parse_assignment_expression(parser);
-
-        if (left && left->type == AST_IDENTIFIER) {
-            return ast_create_assignment(left->data.identifier.name, right);
-        } else {
-            error_syntax(parser->current_token.line, parser->current_token.column,
-                        "Invalid left-hand side in assignment");
-        }
-    } else if (parser_match(parser, TOKEN_PLUS_ASSIGN) || parser_match(parser, TOKEN_MINUS_ASSIGN)) {
-        /* Desugar "x += y" / "x -= y" into "x = x + y" / "x = x - y" -
-         * codegen_assignment()/codegen_binary_expression() already handle
-         * plain assignment and +/- correctly, so this needs no codegen
-         * changes of its own. */
-        TokenType compound_op = parser->current_token.type;
-        parser_advance(parser);
-        ASTNode *right = parser_parse_assignment_expression(parser);
-
-        if (left && left->type == AST_IDENTIFIER) {
-            TokenType binop = (compound_op == TOKEN_PLUS_ASSIGN) ? TOKEN_PLUS : TOKEN_MINUS;
-            ASTNode *combined = ast_create_binary_expr(binop, left, right);
-            return ast_create_assignment(left->data.identifier.name, combined);
-        } else {
-            error_syntax(parser->current_token.line, parser->current_token.column,
-                        "Invalid left-hand side in assignment");
-        }
+    TokenType op;
+    switch (parser->current_token.type) {
+        case TOKEN_ASSIGN:          op = TOKEN_UNKNOWN; break;
+        case TOKEN_PLUS_ASSIGN:     op = TOKEN_PLUS; break;
+        case TOKEN_MINUS_ASSIGN:    op = TOKEN_MINUS; break;
+        case TOKEN_MULTIPLY_ASSIGN: op = TOKEN_MULTIPLY; break;
+        case TOKEN_DIVIDE_ASSIGN:   op = TOKEN_DIVIDE; break;
+        case TOKEN_MODULO_ASSIGN:   op = TOKEN_MODULO; break;
+        default: return left;
     }
-
-    return left;
+    parser_advance(parser);
+    ASTNode *right = parser_parse_assignment_expression(parser);
+    return parser_create_assignment(left, op, right, false);
 }
 
 ASTNode *parser_parse_multiplicative_expression(Parser *parser) {
@@ -1588,14 +1761,63 @@ ASTNode *parser_parse_multiplicative_expression(Parser *parser) {
 }
 
 ASTNode *parser_parse_unary_expression(Parser *parser) {
-    if (parser_match(parser, TOKEN_MINUS) || parser_match(parser, TOKEN_NOT)) {
+    if (parser_match(parser, TOKEN_AMPERSAND)) return parser_parse_address_of(parser);
+    if (parser_match(parser, TOKEN_MULTIPLY)) return parser_parse_pointer_dereference(parser);
+
+    if (parser_match(parser, TOKEN_INCREMENT) || parser_match(parser, TOKEN_DECREMENT)) {
+        TokenType op = parser_match(parser, TOKEN_INCREMENT) ? TOKEN_PLUS : TOKEN_MINUS;
+        parser_advance(parser);
+        ASTNode *operand = parser_parse_unary_expression(parser);
+        return parser_create_assignment(operand, op, ast_create_number(1), false);
+    }
+
+    if (parser_match(parser, TOKEN_SIZEOF)) {
+        int line = parser->current_token.line, column = parser->current_token.column;
+        parser_advance(parser);
+        parser_expect(parser, TOKEN_LPAREN);
+        if (!parser_is_type_specifier(parser->current_token.type) &&
+            !parser_is_type_qualifier(parser->current_token.type)) {
+            error_syntax(line, column, "sizeof is only supported with a type, as in sizeof(int)");
+            return NULL;
+        }
+        int depth;
+        DataType type = parser_parse_type_name(parser, &depth);
+        parser_expect(parser, TOKEN_RPAREN);
+        int size = depth || type == TYPE_LONG ? 8 : type == TYPE_INT ? 4 : type == TYPE_CHAR ? 1 : 0;
+        if (!size) error_syntax(line, column, "sizeof is not supported for this type");
+        return ast_create_number(size);
+    }
+
+    // (type)expression
+    if (parser_match(parser, TOKEN_LPAREN) &&
+        (parser_is_type_specifier(parser->peek_token.type) ||
+         parser_is_type_qualifier(parser->peek_token.type))) {
+        ASTNode *cast = calloc(1, sizeof(ASTNode));
+        if (!cast) return NULL;
+        cast->type = AST_CAST_EXPR;
+        cast->line = parser->current_token.line;
+        cast->column = parser->current_token.column;
+        parser_advance(parser);
+        cast->data.cast_expr.target_type = parser_parse_type_name(parser, &cast->pointer_depth);
+        parser_expect(parser, TOKEN_RPAREN);
+        cast->data.cast_expr.operand = parser_parse_unary_expression(parser);
+        return cast;
+    }
+
+    if (parser_match(parser, TOKEN_PLUS)) {
+        parser_advance(parser);
+        return parser_parse_unary_expression(parser);
+    }
+
+    if (parser_match(parser, TOKEN_MINUS) || parser_match(parser, TOKEN_NOT) ||
+        parser_match(parser, TOKEN_BITWISE_NOT)) {
         TokenType op = parser->current_token.type;
         parser_advance(parser);
         ASTNode *operand = parser_parse_unary_expression(parser);
         return ast_create_unary_expr(op, operand);
     }
 
-    return parser_parse_primary_expression(parser);
+    return parser_parse_primary_expression_with_arrays(parser);
 }
 
 ASTNode *parser_parse_while_statement(Parser *parser) {
@@ -1610,6 +1832,58 @@ ASTNode *parser_parse_while_statement(Parser *parser) {
     return ast_create_while_stmt(condition, body);
 }
 
+// asm("..."), optionally with volatile. Of the extended form only a list of
+// changed registers is accepted: no value is kept in a register between
+// statements, so it can be ignored. Operands can't, so they are an error.
+ASTNode *parser_parse_asm_statement(Parser *parser) {
+    int line = parser->current_token.line, column = parser->current_token.column;
+    parser_advance(parser);
+    parser_parse_type_qualifiers(parser);
+    parser_expect(parser, TOKEN_LPAREN);
+
+    char *code = strdup("");
+    if (!code) error_fatal("Memory allocation failed");
+    if (!parser_match(parser, TOKEN_STRING)) {
+        error_syntax(parser->current_token.line, parser->current_token.column,
+                     "Expected a string in asm");
+    }
+    while (parser_match(parser, TOKEN_STRING)) {
+        const char *text = parser->current_token.value;
+        code = realloc(code, strlen(code) + strlen(text) + 1);
+        if (!code) error_fatal("Memory allocation failed");
+        strcat(code, text);
+        parser_advance(parser);
+    }
+
+    int colons = 0;
+    while (parser_match(parser, TOKEN_COLON)) {
+        colons++;
+        parser_advance(parser);
+    }
+    while (colons == 3 && parser_match(parser, TOKEN_STRING)) {
+        parser_advance(parser);
+        if (parser_match(parser, TOKEN_COMMA)) parser_advance(parser);
+    }
+    if (colons && !parser_match(parser, TOKEN_RPAREN)) {
+        error_syntax(parser->current_token.line, parser->current_token.column,
+                     "Operands in asm are not supported");
+        while (!parser_match(parser, TOKEN_SEMICOLON) && !parser_match(parser, TOKEN_EOF)) {
+            parser_advance(parser);
+        }
+    } else {
+        parser_expect(parser, TOKEN_RPAREN);
+    }
+    parser_expect(parser, TOKEN_SEMICOLON);
+
+    ASTNode *node = ast_create_asm_stmt(code);
+    free(code);
+    if (node) {
+        node->line = line;
+        node->column = column;
+    }
+    return node;
+}
+
 ASTNode *parser_parse_for_statement(Parser *parser) {
     parser_advance(parser); // consume 'for'
 
@@ -1617,7 +1891,14 @@ ASTNode *parser_parse_for_statement(Parser *parser) {
 
     ASTNode *init = NULL;
     if (!parser_match(parser, TOKEN_SEMICOLON)) {
-        init = parser_parse_expression(parser);
+        if (parser_is_type_specifier(parser->current_token.type) ||
+            parser_is_type_qualifier(parser->current_token.type)) {
+            TypeQualifier qualifiers = parser_parse_type_qualifiers(parser);
+            DataType type = parser_parse_type_specifier(parser);
+            init = parser_parse_declarator(parser, type, qualifiers);
+        } else {
+            init = parser_parse_expression(parser);
+        }
     }
     parser_expect(parser, TOKEN_SEMICOLON);
 
@@ -1638,70 +1919,6 @@ ASTNode *parser_parse_for_statement(Parser *parser) {
     return ast_create_for_stmt(init, condition, update, body);
 }
 
-/* The lexer's read_string() doesn't process escape sequences, so an asm
- * string like "mov x0, #1\n\tmov x1, #2" arrives with literal backslash-n
- * (two chars) rather than a real newline - which a real assembler would
- * reject. Unescape just the sequences useful for multi-instruction asm
- * text: \n, \t, \\, \". */
-static char *asm_unescape(const char *raw) {
-    if (!raw) return strdup("");
-    size_t len = strlen(raw);
-    char *out = malloc(len + 1);
-    if (!out) return strdup("");
-
-    size_t j = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (raw[i] == '\\' && i + 1 < len) {
-            char next = raw[i + 1];
-            if (next == 'n') { out[j++] = '\n'; i++; continue; }
-            if (next == 't') { out[j++] = '\t'; i++; continue; }
-            if (next == '\\') { out[j++] = '\\'; i++; continue; }
-            if (next == '"') { out[j++] = '"'; i++; continue; }
-        }
-        out[j++] = raw[i];
-    }
-    out[j] = '\0';
-    return out;
-}
-
-ASTNode *parser_parse_asm_statement(Parser *parser) {
-    parser_advance(parser); // consume 'asm' / '__asm__' / '__asm'
-
-    /* Accept the optional GCC "asm volatile(...)" qualifier. "volatile"
-     * isn't wired up as a lexer keyword in this compiler (it lexes as a
-     * plain identifier), so just skip it if present. */
-    if (parser_match(parser, TOKEN_IDENTIFIER) &&
-        parser->current_token.value &&
-        strcmp(parser->current_token.value, "volatile") == 0) {
-        parser_advance(parser);
-    }
-
-    parser_expect(parser, TOKEN_LPAREN);
-
-    char *code = strdup("");
-    if (parser_match(parser, TOKEN_STRING)) {
-        free(code);
-        code = asm_unescape(parser->current_token.value);
-        parser_advance(parser);
-    } else {
-        error_syntax(parser->current_token.line, parser->current_token.column,
-                    "Expected string literal in asm statement");
-    }
-
-    /* Basic inline asm only: no operand/clobber lists (GCC extended asm's
-     * "asm("..." : outputs : inputs : clobbers)") - just skip anything up
-     * to the closing paren so extended-syntax asm at least parses instead
-     * of derailing the rest of the file. */
-    while (!parser_match(parser, TOKEN_RPAREN) && !parser_match(parser, TOKEN_EOF)) {
-        parser_advance(parser);
-    }
-    parser_expect(parser, TOKEN_RPAREN);
-    parser_expect(parser, TOKEN_SEMICOLON);
-
-    ASTNode *node = ast_create_asm_stmt(code);
-    free(code);
-    return node;
-}
 
 ASTNode *parser_parse_call_expression(Parser *parser, ASTNode *primary) {
     if (!primary || primary->type != AST_IDENTIFIER) {
@@ -1709,6 +1926,8 @@ ASTNode *parser_parse_call_expression(Parser *parser, ASTNode *primary) {
     }
 
     ASTNode *call = ast_create_call_expr(primary->data.identifier.name);
+    call->line = primary->line;
+    call->column = primary->column;
 
     parser_advance(parser); // consume '('
 
@@ -1826,12 +2045,15 @@ ASTNode* parser_parse_array_literal(Parser* parser) {
 
     parser_advance(parser); // consume '{'
 
-    ASTNode** elements = malloc(sizeof(ASTNode*) * 1000); // Max 1000 elements initially
+    ASTNode** elements = NULL;
     int element_count = 0;
 
     if (!parser_match(parser, TOKEN_RBRACE)) {
         do {
-            elements[element_count++] = parser_parse_expression(parser);  // Fixed: use correct function name
+            if (element_count % 64 == 0) {
+                elements = realloc(elements, sizeof(ASTNode*) * (element_count + 64));
+            }
+            elements[element_count++] = parser_parse_expression(parser);
 
             if (parser_match(parser, TOKEN_COMMA)) {
                 parser_advance(parser);
@@ -1883,6 +2105,12 @@ ASTNode *parser_parse_primary_expression_with_arrays(Parser *parser) {
     // Handle array access after primary expression
     if (primary) {
         primary = parser_parse_array_access(parser, primary);
+
+        if (parser_match(parser, TOKEN_INCREMENT) || parser_match(parser, TOKEN_DECREMENT)) {
+            TokenType op = parser_match(parser, TOKEN_INCREMENT) ? TOKEN_PLUS : TOKEN_MINUS;
+            parser_advance(parser);
+            primary = parser_create_assignment(primary, op, ast_create_number(1), true);
+        }
     }
 
     return primary;

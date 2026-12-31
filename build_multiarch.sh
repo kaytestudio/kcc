@@ -9,11 +9,11 @@ cd build || exit 1
 
 # Configure with CMake
 echo "Configuring build..."
-cmake .. -DCMAKE_BUILD_TYPE=Release
+cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_GCC_SH2=OFF -DBUILD_SATURN_TOOLS=OFF
 
 # Build the compiler
 echo "Building KCC..."
-make -j"$(nproc)"
+make -j"$(getconf _NPROCESSORS_ONLN)" kcc
 
 if [ $? -ne 0 ]; then
     echo "❌ Build failed!"
@@ -35,25 +35,25 @@ echo ""
 echo "Generating assembly for different targets..."
 
 # Test with demo program
-DEMO="../example/multiarch_demo.c"
+DEMO="../examples/multiarch_demo.c"
 if [ -f "$DEMO" ]; then
     echo "📝 Compiling multiarch_demo.c for different targets:"
 
     # x86_64 Linux
     echo "  → x86_64-linux"
-    ./kcc --target=x86_64-linux -S -o output/x86_64-linux/demo.s "$DEMO"
+    ./bin/kcc --target=x86_64-linux -S -o output/x86_64-linux/demo "$DEMO"
 
     # x86_64 macOS
     echo "  → x86_64-macos"
-    ./kcc --target=x86_64-macos -S -o output/x86_64-macos/demo.s "$DEMO"
+    ./bin/kcc --target=x86_64-macos -S -o output/x86_64-macos/demo "$DEMO"
 
     # ARM64 Linux
     echo "  → arm64-linux"
-    ./kcc --target=arm64-linux -S -o output/arm64-linux/demo.s "$DEMO"
+    ./bin/kcc --target=arm64-linux -S -o output/arm64-linux/demo "$DEMO"
 
     # ARM64 macOS (Apple Silicon)
     echo "  → arm64-macos"
-    ./kcc --target=arm64-macos -S -o output/arm64-macos/demo.s "$DEMO"
+    ./bin/kcc --target=arm64-macos -S -o output/arm64-macos/demo "$DEMO"
 else
     echo "⚠️ Demo program not found at $DEMO"
 fi

@@ -41,6 +41,7 @@ ASTNode *ast_create_assignment(const char *variable, ASTNode *value);
 
 // AST manipulation functions
 void ast_add_declaration(ASTNode *program, ASTNode *declaration);
+ASTNode *ast_create_ternary(ASTNode *condition, ASTNode *then_expr, ASTNode *else_expr);
 void ast_add_parameter(ASTNode *function, ASTNode *parameter);
 void ast_add_statement(ASTNode *compound_stmt, ASTNode *statement);
 void ast_add_argument(ASTNode *call_expr, ASTNode *argument);

@@ -56,7 +56,7 @@ ASTNode *ast_create_function_decl(DataType return_type, const char *name, ASTNod
 }
 
 ASTNode *ast_create_var_decl(DataType type, const char *name, ASTNode *initializer) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     node->type = AST_VAR_DECL;
@@ -170,7 +170,7 @@ ASTNode *ast_create_asm_stmt(const char *code) {
 
     memset(node, 0, sizeof(ASTNode));
     node->type = AST_ASM_STATEMENT;
-    node->data.asm_stmt.code = code ? strdup(code) : strdup("");
+    node->data.asm_stmt.code = strdup(code ? code : "");
 
     return node;
 }
@@ -258,6 +258,33 @@ ASTNode *ast_create_string(const char *value) {
     return node;
 }
 
+ASTNode *ast_create_parameter(DataType param_type, const char *name) {
+    ASTNode *node = calloc(1, sizeof(ASTNode));
+    if (!node) return NULL;
+
+    node->type = AST_PARAMETER;
+    node->data.parameter.param_type = param_type;
+    node->data.parameter.name = name ? strdup(name) : NULL;
+
+    return node;
+}
+
+void ast_add_parameter(ASTNode *function, ASTNode *parameter) {
+    if (!function || function->type != AST_FUNCTION_DECLARATION || !parameter) return;
+
+    function->data.function_decl.parameter_count++;
+    function->data.function_decl.parameters = realloc(function->data.function_decl.parameters,
+        sizeof(ASTNode*) * function->data.function_decl.parameter_count);
+    function->data.function_decl.parameters[function->data.function_decl.parameter_count - 1] = parameter;
+}
+
+// Uses the if_stmt fields: condition ? then_stmt : else_stmt
+ASTNode *ast_create_ternary(ASTNode *condition, ASTNode *then_expr, ASTNode *else_expr) {
+    ASTNode *node = ast_create_if_stmt(condition, then_expr, else_expr);
+    if (node) node->type = AST_TERNARY_OP;
+    return node;
+}
+
 // AST manipulation functions
 void ast_add_declaration(ASTNode *program, ASTNode *declaration) {
     if (!program || program->type != AST_PROGRAM || !declaration) return;
@@ -309,6 +336,35 @@ void ast_destroy(ASTNode *node) {
             ast_destroy(node->data.function_decl.body);
             break;
 
+        case AST_PARAMETER:
+            free(node->data.parameter.name);
+            break;
+
+        case AST_ARRAY_ACCESS:
+            ast_destroy(node->data.array_access.array_expr);
+            ast_destroy(node->data.array_access.index_expr);
+            break;
+
+        case AST_ARRAY_LITERAL:
+            for (int i = 0; i < node->data.array_literal.element_count; i++) {
+                ast_destroy(node->data.array_literal.elements[i]);
+            }
+            free(node->data.array_literal.elements);
+            break;
+
+        case AST_CAST_EXPR:
+            ast_destroy(node->data.cast_expr.operand);
+            break;
+
+        case AST_ADDRESS_OF:
+            ast_destroy(node->data.address_of.operand);
+            break;
+
+        case AST_POINTER_DEREFERENCE:
+            ast_destroy(node->data.pointer_deref.operand);
+            break;
+
+        case AST_VAR_DECL:
         case AST_VARIABLE_DECLARATION:
             free(node->data.var_decl.name);
             ast_destroy(node->data.var_decl.initializer);
@@ -329,6 +385,7 @@ void ast_destroy(ASTNode *node) {
             ast_destroy(node->data.return_stmt.expression);
             break;
 
+        case AST_TERNARY_OP:
         case AST_IF_STATEMENT:
             ast_destroy(node->data.if_stmt.condition);
             ast_destroy(node->data.if_stmt.then_stmt);
@@ -358,6 +415,7 @@ void ast_destroy(ASTNode *node) {
 
         case AST_ASSIGNMENT:
             free(node->data.assignment.variable);
+            ast_destroy(node->data.assignment.target);
             ast_destroy(node->data.assignment.value);
             break;
 
@@ -375,6 +433,10 @@ void ast_destroy(ASTNode *node) {
 
         case AST_STRING_LITERAL:
             free(node->data.string.value);
+            break;
+
+        case AST_ASM_STATEMENT:
+            free(node->data.asm_stmt.code);
             break;
 
         case AST_OBJC_INTERFACE:

@@ -66,14 +66,13 @@ typedef struct {
     int macro_count;      // Number of user macros
     bool include_env;     // Include environment variable macros
     bool include_system;  // Include system information macros
-    char *target_arch;    // Target architecture (x86_64, arm64)
-    char *target_platform; // Target platform (linux, macos)
-    bool use_multiarch;   // Use multi-architecture codegen
-    bool bare_metal;      // Emit freestanding ELF asm (no Mach-O directives,
-                           // no leading-underscore symbols) for cross-linking
-                           // into a bare-metal target instead of running on
-                           // the host
-
+    KccTarget target;     // CPU and OS to generate code for
+    bool compile_only;    // -c: stop after the object file
+    bool bare_metal;      // --bare-metal: generate code for no operating system
+    char **include_dirs;  // -I directories
+    int include_dir_count;
+    char **link_args;     // -L and -l options for the linker
+    int link_arg_count;
 } CompilerOptions;
 
 // Main compiler functions

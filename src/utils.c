@@ -98,6 +98,8 @@ DataType token_to_data_type(TokenType type) {
             return TYPE_FLOAT;
         case TOKEN_CHAR_KW:
             return TYPE_CHAR;
+        case TOKEN_LONG:
+            return TYPE_LONG;
         default:
             return TYPE_UNKNOWN;
     }
@@ -114,6 +116,8 @@ const char* data_type_to_string(DataType type) {
             return "float";
         case TYPE_CHAR:
             return "char";
+        case TYPE_LONG:
+            return "long";
         case TYPE_UNKNOWN:
         default:
             return "unknown";

@@ -211,10 +211,13 @@ typedef enum {
     // ARC-specific keywords
     TOKEN_BRIDGE,           // __bridge
     TOKEN_BRIDGE_RETAINED,  // __bridge_retained
-    TOKEN_BRIDGE_TRANSFER,  // __bridge_transfer
+    TOKEN_BRIDGE_TRANSFER, // __bridge_transfer
 
-    // Inline assembly: asm("...") / __asm__("...") / __asm("...")
-    TOKEN_ASM
+    TOKEN_ASM,             // asm, __asm__ or __asm
+
+    TOKEN_MULTIPLY_ASSIGN, // *=
+    TOKEN_DIVIDE_ASSIGN,   // /=
+    TOKEN_MODULO_ASSIGN    // %=
 
 } TokenType;
 
@@ -482,6 +485,13 @@ struct ASTNode {
     int line;
     int column;
 
+    // Declarator details for variables, parameters and function return types
+    int pointer_depth;           // number of '*'
+    bool is_array;               // declared with []
+    int array_size;              // element count, 0 when written as []
+    bool is_static;
+    bool is_variadic;            // function takes "..."
+
     // Add ARC metadata
     ARCInfo arc_info;
 
@@ -556,10 +566,8 @@ struct ASTNode {
             struct ASTNode *expression;
         } return_stmt;
 
-        // Inline assembly: raw instruction text, spliced verbatim into the
-        // generated .s output. Basic form only (no operand/clobber lists -
-        // GCC-style "asm("..." : outputs : inputs : clobbers)" extended
-        // syntax isn't supported).
+        // Inline assembly, copied to the output as it is. The text still has
+        // its C escapes, like a string literal's.
         struct {
             char *code;
         } asm_stmt;
@@ -612,8 +620,11 @@ struct ASTNode {
         } string;
 
         struct {
-            char *variable;
+            char *variable;              // name when the target is a plain variable, else ""
             struct ASTNode *value;
+            struct ASTNode *target;      // what is assigned to
+            TokenType op;                // operator of a compound assignment, else TOKEN_UNKNOWN
+            bool is_postfix;             // x++ / x--: the value is the old one
         } assignment;
 
         // Objective-C specific nodes
@@ -814,28 +825,36 @@ typedef struct Parser {
     bool objc_mode;              // Enable Objective-C parsing
 } Parser;
 
+/** CPU that kcc generates code for */
+typedef enum {
+    KCC_ARCH_ARM64,
+    KCC_ARCH_X86_64
+} KccArch;
+
+/** Operating system that kcc generates code for */
+typedef enum {
+    KCC_PLATFORM_MACOS,
+    KCC_PLATFORM_LINUX,
+    KCC_PLATFORM_NONE   // --bare-metal: ELF assembly for no operating system
+} KccPlatform;
+
+typedef struct {
+    KccArch arch;
+    KccPlatform platform;
+} KccTarget;
+
 /**
  * @brief CodeGenerator structure
  */
-#define CODEGEN_MAX_LOCALS 64
-
 typedef struct CodeGenerator {
     FILE *output_file;
     int label_counter;
     int temp_counter;
     bool objc_mode;              // Enable Objective-C code generation
-    bool bare_metal;             // Freestanding ELF asm, no Mach-O directives
     SymbolTable *symbol_table;   // Now properly forward declared
-
-    // Local variable stack-frame offsets: flat, reset per function (not
-    // scope-aware - shadowing/re-declaration isn't handled, matching this
-    // codegen's existing single-flat-frame simplicity elsewhere). See
-    // codegen_function_declaration/codegen_variable_declaration/
-    // codegen_identifier/codegen_assignment in codegen.c.
-    char *local_names[CODEGEN_MAX_LOCALS];
-    int local_offsets[CODEGEN_MAX_LOCALS];
-    int local_count;
-    int local_frame_size;        // 16-byte-aligned total, 0 if no locals
+    KccTarget target;            // CPU and OS to generate code for
+    int scope_start;             // first local of the innermost scope
+    struct HostState *host;      // private to host_codegen.c
 } CodeGenerator;
 
 // Utility function declarations
@@ -899,7 +918,8 @@ typedef enum {
  */
 typedef struct ConditionalState {
     ConditionalType type;
-    bool condition_met;
+    bool condition_met;          // a branch of this #if has been taken
+    bool active;                 // the current branch is being compiled
     bool else_taken;
     int line_number;
 } ConditionalState;
