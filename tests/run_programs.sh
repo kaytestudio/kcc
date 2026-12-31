@@ -26,6 +26,7 @@ fi
 
 for arch in $archs; do
     if [ "$(uname -s)" = Darwin ]; then cc="clang -arch $arch"; else cc=cc; fi
+    cc="$cc -ffp-contract=off"      # as kcc never joins a * b + c into one operation
     for source in "$tests"/programs/*.c; do
         name=$(basename "$source" .c)
         out="$work/$name-$arch"
@@ -42,23 +43,29 @@ for arch in $archs; do
     sed -e 's/many_extern/unused/; s/int many(/int many_extern(/; /^int main/,$d' \
         "$tests/programs/calls.c" >"$work/helper.c"
     sed -e 's/^#ifdef KCC_TEST_HELPER/#if 1/' "$tests/programs/calls.c" >"$work/caller.c"
-    abi="$work/abi-$arch"
-    if "$kcc" -arch "$arch" -c -o "$abi-helper-kcc.o" "$work/helper.c" >"$abi.log" 2>&1 &&
-       "$kcc" -arch "$arch" -c -o "$abi-caller-kcc.o" "$work/caller.c" >>"$abi.log" 2>&1 &&
-       $cc -w -c -o "$abi-helper-cc.o" "$work/helper.c" &&
-       $cc -w -c -o "$abi-caller-cc.o" "$work/caller.c"; then
-        for pair in "cc cc" "kcc cc" "cc kcc" "kcc kcc"; do
-            set -- $pair
-            $cc -o "$abi-$1-$2" "$abi-caller-$1.o" "$abi-helper-$2.o" && "$abi-$1-$2" >"$abi-$1-$2.txt"
-            if [ -s "$abi-cc-cc.txt" ] && diff "$abi-cc-cc.txt" "$abi-$1-$2.txt"; then
-                echo "ok: $1 calling $2 ($arch)"
-            else
-                fail "$1 calling $2 ($arch)"
-            fi
-        done
-    else
-        fail "abi ($arch)"; cat "$abi.log"
-    fi
+    for kind in struct_calls linkage; do
+        { echo '#define HELPER_ONLY'; cat "$tests/programs/$kind.c"; } >"$work/${kind}_helper.c"
+        { echo '#define CALLER_ONLY'; cat "$tests/programs/$kind.c"; } >"$work/${kind}_caller.c"
+    done
+    for kind in "" struct_calls_ linkage_; do
+        abi="$work/${kind}abi-$arch"
+        if "$kcc" -arch "$arch" -c -o "$abi-helper-kcc.o" "$work/${kind}helper.c" >"$abi.log" 2>&1 &&
+           "$kcc" -arch "$arch" -c -o "$abi-caller-kcc.o" "$work/${kind}caller.c" >>"$abi.log" 2>&1 &&
+           $cc -w -c -o "$abi-helper-cc.o" "$work/${kind}helper.c" &&
+           $cc -w -c -o "$abi-caller-cc.o" "$work/${kind}caller.c"; then
+            for pair in "cc cc" "kcc cc" "cc kcc" "kcc kcc"; do
+                set -- $pair
+                $cc -o "$abi-$1-$2" "$abi-caller-$1.o" "$abi-helper-$2.o" && "$abi-$1-$2" >"$abi-$1-$2.txt"
+                if [ -s "$abi-cc-cc.txt" ] && diff "$abi-cc-cc.txt" "$abi-$1-$2.txt"; then
+                    echo "ok: ${kind:-calls_}split, $1 calling $2 ($arch)"
+                else
+                    fail "${kind:-calls_}split, $1 calling $2 ($arch)"
+                fi
+            done
+        else
+            fail "${kind:-calls_}split ($arch)"; cat "$abi.log"
+        fi
+    done
 done
 
 # Every target must at least generate assembly
@@ -79,6 +86,14 @@ for arch in arm64 x86_64; do
     else
         fail "bare metal ($arch)"; cat "$out.log"
     fi
+done
+
+# Plain char is unsigned on arm64, except on Apple's systems
+echo 'int f(char *p) { return *p; }' >"$work/char.c"
+for pair in "arm64-linux ldrb" "arm64-macos ldrsb" "x86_64-linux movsbq"; do
+    set -- $pair
+    "$kcc" --target=$1 -S -o "$work/char" "$work/char.c" >/dev/null 2>&1 && grep -q "$2" "$work/char.s" ||
+        fail "sign of char ($1)"
 done
 
 for source in "$tests"/errors/*.c; do

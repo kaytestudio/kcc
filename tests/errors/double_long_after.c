@@ -1,0 +1,1 @@
+double long x; int main() { return 0; }

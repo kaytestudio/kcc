@@ -1,0 +1,1 @@
+struct s; int main() { struct s x; return 0; }

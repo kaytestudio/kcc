@@ -2,6 +2,7 @@
 
 #include "types.h"
 #include "ast.h"
+#include "error.h"
 #include <stdlib.h>
 #include <string.h>
 ASTNode *ast_create_typedef(ASTNode *base_type, const char *alias_name);
@@ -29,7 +30,7 @@ bool is_objc_object_type(DataType type) {
 
 // Basic AST creation functions
 ASTNode *ast_create_program(void) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -41,7 +42,7 @@ ASTNode *ast_create_program(void) {
 }
 
 ASTNode *ast_create_function_decl(DataType return_type, const char *name, ASTNode **params, ASTNode *body) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -72,7 +73,7 @@ ASTNode *ast_create_var_decl(DataType type, const char *name, ASTNode *initializ
 }
 
 ASTNode *ast_create_compound_stmt(void) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -84,7 +85,7 @@ ASTNode *ast_create_compound_stmt(void) {
 }
 
 ASTNode *ast_create_expression_stmt(ASTNode *expr) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -95,7 +96,7 @@ ASTNode *ast_create_expression_stmt(ASTNode *expr) {
 }
 
 ASTNode *ast_create_return_stmt(ASTNode *expr) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -106,7 +107,7 @@ ASTNode *ast_create_return_stmt(ASTNode *expr) {
 }
 
 ASTNode *ast_create_if_stmt(ASTNode *condition, ASTNode *then_stmt, ASTNode *else_stmt) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -119,7 +120,7 @@ ASTNode *ast_create_if_stmt(ASTNode *condition, ASTNode *then_stmt, ASTNode *els
 }
 
 ASTNode *ast_create_while_stmt(ASTNode *condition, ASTNode *body) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -131,7 +132,7 @@ ASTNode *ast_create_while_stmt(ASTNode *condition, ASTNode *body) {
 }
 
 ASTNode *ast_create_for_stmt(ASTNode *init, ASTNode *condition, ASTNode *update, ASTNode *body) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -145,7 +146,7 @@ ASTNode *ast_create_for_stmt(ASTNode *init, ASTNode *condition, ASTNode *update,
 }
 
 ASTNode *ast_create_break_stmt(void) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -155,7 +156,7 @@ ASTNode *ast_create_break_stmt(void) {
 }
 
 ASTNode *ast_create_continue_stmt(void) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -165,7 +166,7 @@ ASTNode *ast_create_continue_stmt(void) {
 }
 
 ASTNode *ast_create_asm_stmt(const char *code) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -176,7 +177,7 @@ ASTNode *ast_create_asm_stmt(const char *code) {
 }
 
 ASTNode *ast_create_binary_expr(TokenType op, ASTNode *left, ASTNode *right) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -189,7 +190,7 @@ ASTNode *ast_create_binary_expr(TokenType op, ASTNode *left, ASTNode *right) {
 }
 
 ASTNode *ast_create_unary_expr(TokenType op, ASTNode *operand) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -201,7 +202,7 @@ ASTNode *ast_create_unary_expr(TokenType op, ASTNode *operand) {
 }
 
 ASTNode *ast_create_assignment(const char *variable, ASTNode *value) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -213,7 +214,7 @@ ASTNode *ast_create_assignment(const char *variable, ASTNode *value) {
 }
 
 ASTNode *ast_create_call_expr(const char *function_name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -226,7 +227,7 @@ ASTNode *ast_create_call_expr(const char *function_name) {
 }
 
 ASTNode *ast_create_identifier(const char *name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -236,19 +237,36 @@ ASTNode *ast_create_identifier(const char *name) {
     return node;
 }
 
-ASTNode *ast_create_number(int value) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+ASTNode *ast_create_number(long value, DataType type) {
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
     node->type = AST_NUMBER_LITERAL;
     node->data.number.value = value;
+    node->data.number.type = type;
 
     return node;
 }
 
+ASTNode *ast_create_float_literal(float value) {
+    ASTNode *node = calloc(1, sizeof(ASTNode));
+    if (!node) return NULL;
+    node->type = AST_FLOAT_LITERAL;
+    node->data.float_literal.value = value;
+    return node;
+}
+
+ASTNode *ast_create_double_literal(double value) {
+    ASTNode *node = calloc(1, sizeof(ASTNode));
+    if (!node) return NULL;
+    node->type = AST_DOUBLE_LITERAL;
+    node->data.double_literal.value = value;
+    return node;
+}
+
 ASTNode *ast_create_string(const char *value) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -317,6 +335,9 @@ void ast_add_argument(ASTNode *call, ASTNode *argument) {
 void ast_destroy(ASTNode *node) {
     if (!node) return;
 
+    ast_destroy(node->next_declared);
+    free(node->section);
+    free(node->register_name);
     switch (node->type) {
         case AST_PROGRAM:
             for (int i = 0; i < node->data.program.declaration_count; i++) {
@@ -352,7 +373,13 @@ void ast_destroy(ASTNode *node) {
             free(node->data.array_literal.elements);
             break;
 
+        case AST_SIZEOF_EXPR:
+            ast_destroy(node->data.sizeof_expr.operand);
+            break;
+
+        case AST_COMPOUND_LITERAL:
         case AST_CAST_EXPR:
+        case AST_VA_ARG:
             ast_destroy(node->data.cast_expr.operand);
             break;
 
@@ -392,6 +419,16 @@ void ast_destroy(ASTNode *node) {
             ast_destroy(node->data.if_stmt.else_stmt);
             break;
 
+        case AST_LABEL_STATEMENT:
+        case AST_GOTO_STATEMENT:
+            free(node->data.label_stmt.name);
+            ast_destroy(node->data.label_stmt.low);
+            ast_destroy(node->data.label_stmt.high);
+            ast_destroy(node->data.label_stmt.statement);
+            break;
+
+        case AST_DO_STATEMENT:
+        case AST_SWITCH_BLOCK:
         case AST_WHILE_STATEMENT:
             ast_destroy(node->data.while_stmt.condition);
             ast_destroy(node->data.while_stmt.body);
@@ -404,6 +441,7 @@ void ast_destroy(ASTNode *node) {
             ast_destroy(node->data.for_stmt.body);
             break;
 
+        case AST_MEMBER_ACCESS:
         case AST_BINARY_OP:
             ast_destroy(node->data.binary_expr.left);
             ast_destroy(node->data.binary_expr.right);
@@ -421,6 +459,7 @@ void ast_destroy(ASTNode *node) {
 
         case AST_FUNCTION_CALL:
             free(node->data.call_expr.function_name);
+            ast_destroy(node->data.call_expr.callee);
             for (int i = 0; i < node->data.call_expr.argument_count; i++) {
                 ast_destroy(node->data.call_expr.arguments[i]);
             }
@@ -437,6 +476,14 @@ void ast_destroy(ASTNode *node) {
 
         case AST_ASM_STATEMENT:
             free(node->data.asm_stmt.code);
+            for (int i = 0; i < node->data.asm_stmt.operand_count; i++) {
+                free(node->data.asm_stmt.operands[i].name);
+                free(node->data.asm_stmt.operands[i].constraint);
+                ast_destroy(node->data.asm_stmt.operands[i].value);
+            }
+            free(node->data.asm_stmt.operands);
+            for (int i = 0; i < node->data.asm_stmt.clobber_count; i++) free(node->data.asm_stmt.clobbers[i]);
+            free(node->data.asm_stmt.clobbers);
             break;
 
         case AST_OBJC_INTERFACE:
@@ -504,12 +551,13 @@ void ast_destroy(ASTNode *node) {
             break;
     }
 
+    free(node->init_field);
     free(node);
 }
 
 // Objective-C Interface
 ASTNode *ast_create_objc_interface(const char *class_name, const char *superclass_name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -527,7 +575,7 @@ ASTNode *ast_create_objc_interface(const char *class_name, const char *superclas
 
 // Objective-C Implementation
 ASTNode *ast_create_objc_implementation(const char *class_name, const char *category_name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -543,7 +591,7 @@ ASTNode *ast_create_objc_implementation(const char *class_name, const char *cate
 
 // Objective-C Protocol
 ASTNode *ast_create_objc_protocol(const char *protocol_name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -558,7 +606,7 @@ ASTNode *ast_create_objc_protocol(const char *protocol_name) {
 
 // Objective-C Method
 ASTNode *ast_create_objc_method(ObjCMethodType method_type, DataType return_type, const char *selector, ASTNode *body) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -574,7 +622,7 @@ ASTNode *ast_create_objc_method(ObjCMethodType method_type, DataType return_type
 
 // Objective-C Property
 ASTNode *ast_create_objc_property(DataType property_type, const char *property_name, ObjCPropertyAttributes attributes) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -589,7 +637,7 @@ ASTNode *ast_create_objc_property(DataType property_type, const char *property_n
 
 // Objective-C Synthesize
 ASTNode *ast_create_objc_synthesize(const char *property_name, const char *ivar_name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -603,7 +651,7 @@ ASTNode *ast_create_objc_synthesize(const char *property_name, const char *ivar_
 
 // Objective-C Dynamic (stub)
 ASTNode *ast_create_objc_dynamic(const char *property_name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -616,7 +664,7 @@ ASTNode *ast_create_objc_dynamic(const char *property_name) {
 
 // Objective-C Message Send
 ASTNode *ast_create_objc_message_send(ASTNode *receiver, const char *selector) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -632,7 +680,7 @@ ASTNode *ast_create_objc_message_send(ASTNode *receiver, const char *selector) {
 
 // Objective-C String Literal
 ASTNode *ast_create_objc_string(const char *value) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -645,7 +693,7 @@ ASTNode *ast_create_objc_string(const char *value) {
 
 // Objective-C Boolean
 ASTNode *ast_create_objc_boolean(bool value) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -658,7 +706,7 @@ ASTNode *ast_create_objc_boolean(bool value) {
 
 // Objective-C nil
 ASTNode *ast_create_objc_nil(void) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -671,7 +719,7 @@ ASTNode *ast_create_objc_nil(void) {
 
 // Objective-C self
 ASTNode *ast_create_objc_self(void) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -684,7 +732,7 @@ ASTNode *ast_create_objc_self(void) {
 
 // Objective-C super
 ASTNode *ast_create_objc_super(void) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -697,7 +745,7 @@ ASTNode *ast_create_objc_super(void) {
 
 // Objective-C Selector
 ASTNode *ast_create_objc_selector(const char *selector_name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -710,7 +758,7 @@ ASTNode *ast_create_objc_selector(const char *selector_name) {
 
 // Objective-C Encode
 ASTNode *ast_create_objc_encode(DataType type) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -723,7 +771,7 @@ ASTNode *ast_create_objc_encode(DataType type) {
 
 // Objective-C Try Statement
 ASTNode *ast_create_objc_try(ASTNode *try_body, ASTNode **catch_blocks, int catch_count, ASTNode *finally_block) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -739,7 +787,7 @@ ASTNode *ast_create_objc_try(ASTNode *try_body, ASTNode **catch_blocks, int catc
 
 // Objective-C Catch Block
 ASTNode *ast_create_objc_catch(DataType exception_type, const char *exception_var, ASTNode *catch_body) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -754,7 +802,7 @@ ASTNode *ast_create_objc_catch(DataType exception_type, const char *exception_va
 
 // Objective-C Throw Statement
 ASTNode *ast_create_objc_throw(ASTNode *exception_expr) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -767,7 +815,7 @@ ASTNode *ast_create_objc_throw(ASTNode *exception_expr) {
 
 // Objective-C Synchronized Statement
 ASTNode *ast_create_objc_synchronized(ASTNode *sync_object, ASTNode *sync_body) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -782,7 +830,7 @@ ASTNode *ast_create_objc_synchronized(ASTNode *sync_object, ASTNode *sync_body) 
 
 // Objective-C Autoreleasepool Statement
 ASTNode *ast_create_objc_autoreleasepool(ASTNode *pool_body) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -797,7 +845,7 @@ ASTNode *ast_create_objc_autoreleasepool(ASTNode *pool_body) {
 
 // Property Access
 ASTNode *ast_create_property_access(ASTNode *object, const char *property_name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -852,7 +900,7 @@ void ast_add_objc_protocol_property(ASTNode *protocol, ASTNode *property) {
 // Add these implementations to your ast.c file
 
 ASTNode *ast_create_typedef(ASTNode *base_type, const char *alias_name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -864,7 +912,7 @@ ASTNode *ast_create_typedef(ASTNode *base_type, const char *alias_name) {
 }
 
 ASTNode *ast_create_struct(const char *name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -877,7 +925,7 @@ ASTNode *ast_create_struct(const char *name) {
 }
 
 ASTNode *ast_create_union(const char *name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -890,7 +938,7 @@ ASTNode *ast_create_union(const char *name) {
 }
 
 ASTNode *ast_create_enum(const char *name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -903,7 +951,7 @@ ASTNode *ast_create_enum(const char *name) {
 }
 
 ASTNode *ast_create_enum_constant(const char *name, int value) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -915,7 +963,7 @@ ASTNode *ast_create_enum_constant(const char *name, int value) {
 }
 
 ASTNode *ast_create_struct_member(DataType type, const char *name, int bitfield_width) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     node->type = AST_STRUCT_MEMBER;
@@ -929,7 +977,7 @@ ASTNode *ast_create_struct_member(DataType type, const char *name, int bitfield_
 }
 
 ASTNode *ast_create_basic_type(DataType type) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -940,7 +988,7 @@ ASTNode *ast_create_basic_type(DataType type) {
 }
 
 ASTNode *ast_create_var_decl_with_type_node(ASTNode *type_node, const char *name) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     memset(node, 0, sizeof(ASTNode));
@@ -1012,7 +1060,7 @@ void ast_set_member_type_node(ASTNode *member, ASTNode *type_node) {
 // Create array declaration AST node
 ASTNode* ast_create_array_declaration(ASTNode* element_type, ASTNode* size_expr,
                                      int is_dynamic, int line, int column) {
-    ASTNode* node = malloc(sizeof(ASTNode));
+    ASTNode* node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     node->type = AST_ARRAY_DECLARATION;
@@ -1036,7 +1084,7 @@ ASTNode* ast_create_array_declaration(ASTNode* element_type, ASTNode* size_expr,
 ASTNode* ast_create_multidim_array_declaration(ASTNode* element_type,
                                               ASTNode** dimensions, int dim_count,
                                               int line, int column) {
-    ASTNode* node = malloc(sizeof(ASTNode));
+    ASTNode* node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     node->type = AST_ARRAY_DECLARATION;
@@ -1056,7 +1104,7 @@ ASTNode* ast_create_multidim_array_declaration(ASTNode* element_type,
 // Create array access AST node
 ASTNode* ast_create_array_access(ASTNode* array_expr, ASTNode* index_expr,
                                 int line, int column) {
-    ASTNode* node = malloc(sizeof(ASTNode));
+    ASTNode* node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     node->type = AST_ARRAY_ACCESS;
@@ -1073,7 +1121,7 @@ ASTNode* ast_create_array_access(ASTNode* array_expr, ASTNode* index_expr,
 // Create array literal AST node
 ASTNode* ast_create_array_literal(ASTNode** elements, int element_count,
                                  int line, int column) {
-    ASTNode* node = malloc(sizeof(ASTNode));
+    ASTNode* node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     node->type = AST_ARRAY_LITERAL;
@@ -1090,7 +1138,7 @@ ASTNode* ast_create_array_literal(ASTNode** elements, int element_count,
 
 // Create address-of operator AST node
 ASTNode* ast_create_address_of(ASTNode* operand, int line, int column) {
-    ASTNode* node = malloc(sizeof(ASTNode));
+    ASTNode* node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     node->type = AST_ADDRESS_OF;
@@ -1105,7 +1153,7 @@ ASTNode* ast_create_address_of(ASTNode* operand, int line, int column) {
 
 // Create pointer dereference AST node
 ASTNode* ast_create_pointer_dereference(ASTNode* operand, int line, int column) {
-    ASTNode* node = malloc(sizeof(ASTNode));
+    ASTNode* node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     node->type = AST_POINTER_DEREFERENCE;
@@ -1190,7 +1238,7 @@ void ast_destroy_array_node(ASTNode* node) {
 
 ASTNode* ast_create_arc_var_decl(DataType type, const char* name,
                                  ASTNode* initializer, ARCQualifier qualifier) {
-    ASTNode* node = malloc(sizeof(ASTNode));
+    ASTNode* node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     node->type = AST_VAR_DECL;
@@ -1217,7 +1265,7 @@ ASTNode* ast_create_arc_var_decl(DataType type, const char* name,
 }
 
 ASTNode *ast_create_switch_stmt(ASTNode *expression) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     node->type = AST_SWITCH_STATEMENT;
@@ -1229,7 +1277,7 @@ ASTNode *ast_create_switch_stmt(ASTNode *expression) {
 }
 
 ASTNode *ast_create_case_stmt(ASTNode *value, bool is_default) {
-    ASTNode *node = malloc(sizeof(ASTNode));
+    ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;
 
     node->type = AST_CASE_STATEMENT;
@@ -1261,4 +1309,73 @@ void ast_add_statement_to_case(ASTNode *case_node, ASTNode *stmt) {
         sizeof(ASTNode*) * case_node->data.case_stmt.statement_count
     );
     case_node->data.case_stmt.statements[case_node->data.case_stmt.statement_count - 1] = stmt;
+}
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/** The size of a type, or 0 when it is not complete or not supported. */
+long type_spec_size(TypeSpec type) {
+    if (type.array < 0) return 0;
+    long size = type.depth ? 8 : type.record ? type.record->size : data_type_size(type.base);
+    return type.array ? size * type.array : size;
+}
+
+int type_spec_align(TypeSpec type) {
+    if (!type.depth && type.record) return type.record->align;
+    type.array = 0;
+    long size = type_spec_size(type);
+    return size ? (int)size : 1;
+}
+
+/** True if two types are compatible: an array size or parameters left out match any. */
+bool type_spec_same(TypeSpec a, TypeSpec b) {
+    if (a.base != b.base || a.depth != b.depth || !a.array != !b.array ||
+        (a.array > 0 && b.array > 0 && a.array != b.array) || !a.record != !b.record) return false;
+    if (a.record == b.record) return true;
+    if (a.record->kind != b.record->kind || a.record->kind == RECORD_STRUCT ||
+        !type_spec_same(a.record->inner, b.record->inner)) return false;
+    if (a.record->kind == RECORD_ARRAY || !a.record->has_prototype || !b.record->has_prototype) return true;
+    if (a.record->param_count != b.record->param_count ||
+        a.record->is_variadic != b.record->is_variadic) return false;
+    for (int i = 0; i < a.record->param_count; i++) {
+        if (!type_spec_same(a.record->params[i], b.record->params[i])) return false;
+    }
+    return true;
+}
+
+/** Makes an array or function type out of the whole array or the returned type. */
+RecordType *type_add(RecordType **list, RecordKind kind, TypeSpec inner) {
+    RecordType *type = calloc(1, sizeof(RecordType));
+    if (!type) error_fatal("Memory allocation failed");
+    type->kind = kind;
+    type->inner = inner;
+    type->align = 1;
+    if (kind == RECORD_ARRAY) {
+        type->size = type_spec_size(inner);
+        type->align = type_spec_align(inner);
+    }
+    type->complete = true;
+    type->next = *list;
+    *list = type;
+    return type;
+}
+
+TypeSpec type_pointer_to(RecordType **list, TypeSpec type) {
+    if (type.array) type = (TypeSpec){TYPE_ARRAY, 0, 0, type_add(list, RECORD_ARRAY, type)};
+    type.depth++;
+    return type;
+}
+
+void type_free_all(RecordType *list) {
+    while (list) {
+        RecordType *type = list;
+        list = type->next;
+        for (int i = 0; i < type->field_count; i++) free(type->fields[i].name);
+        free(type->fields);
+        free(type->params);
+        free(type->tag);
+        free(type);
+    }
 }

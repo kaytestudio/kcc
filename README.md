@@ -121,16 +121,22 @@ for each CPU and compares the results with the system compiler's.
 
 ### What the ARM64/x86-64 compiler accepts
 
-- `int`, `char`, `long` (and `long long`), `void`, pointers, one-dimensional arrays, `const`
-- Functions, prototypes, recursion, calls to the C library including `printf`
-- `if`, `while`, `for`, `break`, `continue`, `return`; all operators except `&=`, `|=`, `^=`, `<<=`, `>>=` and the comma operator
-- Casts, `sizeof(type)`, global variables, string and character literals
-- Inline assembly without operands: `asm("...")`, also with `volatile` and a list of changed registers
+- `char`, `short`, `int`, `long` (and `long long`), each also `signed` or `unsigned`, `float`, `double`, `void`, pointers, arrays (also of arrays, and pointers to them), `const`
+- `enum`, with constants usable in array sizes and initializers
+- `struct` and `union`: nested and anonymous ones, pointers to them, `.` and `->`, assignment, passing and returning them by value, `{...}` initializers with `.member =` and `[index] =`, and `(type){...}`
+- `__attribute__` with `packed`, `aligned(N)`, `section` and `weak`; ones that only advise the compiler, such as `format`, are ignored
+- Pointers to functions: in variables, tables, members, parameters and return types, with and without a `typedef`
+- `#pragma pack`; other pragmas are ignored
+- `static`, `extern` and `inline` functions; `static` variables inside functions; `extern` and repeated declarations of global variables
+- Functions, prototypes, recursion, calls to the C library including `printf` and the common ones of `<math.h>`; functions of your own that take `...`, with `va_list`
+- `_Static_assert`, `offsetof`, and the built-ins for swapping bytes, counting zero bits (`ctz`, `clz`) and atomic loads, stores, exchanges, additions and subtractions
+- `if`, `while`, `do`, `for`, `switch` (also with `case 1 ... 5`), `break`, `continue`, `goto`, `return`; all operators
+- `typedef`; `size_t`, `uint8_t` and the other fixed-size types are always known
+- Casts, `sizeof`, constant expressions as array sizes, global variables, string and character literals
+- Inline assembly: `asm("..." : outputs : inputs : changes)` with the constraints `r`, `m`, `i`, digits and the x86-64 register letters, named operands, and `register` variables tied to a register
 - `#define` without parameters, `#if`/`#ifdef`/`#elif`/`#else`, `#include "file"`; system headers are skipped
 
-Not yet supported, and reported as errors: `struct`, `union`, `enum` and `typedef` in use,
-`switch`, `do`, `goto`, `float`, `double`, `short`, `unsigned`, function pointers,
-multi-dimensional arrays, macros with parameters, operands in inline assembly, and Objective-C.
+Not yet supported, and reported as errors: bit-fields, `long double`, macros with parameters, and Objective-C.
 
 ### Windows with OpenZinc
 
@@ -306,6 +312,7 @@ kcc/
 │   ├── ast.c
 │   ├── codegen.c
 │   ├── host_codegen.c     # ARM64 and x86-64 code generator
+│   ├── arm_tidy.c         # Shortens the ARM64 code
 │   ├── multiarch_codegen.c
 │   ├── sh2_*.c            # SH-2 codegen, optimizer, register allocator
 │   ├── sh4_*.c            # SH-4 codegen, optimizer, register allocator
@@ -372,7 +379,7 @@ kcc/
 ## Known Limitations
 
 * Objective-C support is **highly experimental**.
-* No general optimizations performed on host targets (SH-2/SH-4 have dedicated optimizer passes).
+* ARM64 code is always shortened (values kept in registers, no needless instructions), but variables stay in memory. x86-64 code is not optimized (SH-2/SH-4 have dedicated optimizer passes).
 * Limited standard library support.
 * Preprocessor lacks complex macro handling.
 * Inline assembly not supported.

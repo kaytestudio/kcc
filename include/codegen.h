@@ -19,6 +19,8 @@ char *codegen_new_temp(CodeGenerator *codegen);
 KccTarget codegen_host_target(void);
 
 // Decodes the escapes in a string literal; returns the decoded length
+bool codegen_char_is_unsigned(KccTarget target);
+bool codegen_const_value(ASTNode *node, bool char_unsigned, long *value, DataType *type);
 int codegen_decode_string(const char *text, char *out);
 
 // Array code generation functions

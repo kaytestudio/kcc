@@ -190,6 +190,11 @@ int compile_file(const char *input_file, const char *output_file, CompilerOption
     if (opts->debug) debug_print_tokens(source, input_file);
 
     lexer = lexer_create(source, input_file);
+    if (lexer) {
+        lexer->char_unsigned = codegen_char_is_unsigned(opts->target);
+        lexer->va_list_kind = opts->target.arch != KCC_ARCH_ARM64 ? 1 :
+                              opts->target.platform == KCC_PLATFORM_MACOS ? 0 : 2;
+    }
     parser = lexer ? parser_create(lexer) : NULL;
     if (!parser) goto cleanup;
     ast = parser_parse_program(parser);

@@ -217,7 +217,12 @@ typedef enum {
 
     TOKEN_MULTIPLY_ASSIGN, // *=
     TOKEN_DIVIDE_ASSIGN,   // /=
-    TOKEN_MODULO_ASSIGN    // %=
+    TOKEN_MODULO_ASSIGN,   // %=
+    TOKEN_AND_ASSIGN,      // &=
+    TOKEN_OR_ASSIGN,       // |=
+    TOKEN_XOR_ASSIGN,      // ^=
+    TOKEN_LEFT_SHIFT_ASSIGN,  // <<=
+    TOKEN_RIGHT_SHIFT_ASSIGN  // >>=
 
 } TokenType;
 
@@ -353,6 +358,11 @@ typedef enum {
     // NEW: Complex types - ADD THESE
     AST_FUNCTION_POINTER,
     AST_SIZEOF_EXPR,
+    AST_DO_STATEMENT,            // stored like a while loop
+    AST_SWITCH_BLOCK,            // a switch in C; stored like a while loop
+    AST_LABEL_STATEMENT,         // name:, case value: or default:
+    AST_GOTO_STATEMENT,
+    AST_COMPOUND_LITERAL,        // (type){...}; stored like a cast
     AST_CAST_EXPR,
     AST_FLOAT_LITERAL,
     AST_DOUBLE_LITERAL,
@@ -363,6 +373,7 @@ typedef enum {
     AST_SWITCH_STATEMENT,
     AST_CASE_STATEMENT,
     AST_DEFAULT_STATEMENT,
+    AST_VA_ARG,                 // va_arg(operand, type), stored like a cast
 
     // Special
     AST_PROGRAM
@@ -400,6 +411,7 @@ typedef struct Token {
     char *lexeme;            // Alternative name for compatibility
     int line;                // Line number
     int column;              // Column number
+    int pack;                // The #pragma pack in effect here, or 0
     union {
         int int_value;
         float float_value;
@@ -475,6 +487,60 @@ typedef struct {
 } PointerDereference;
 
 /**
+ * A type: its base, the number of '*' and an array length. That can't say "a
+ * pointer to an array" or what a function takes, so those are types of their
+ * own, which `record` points at.
+ */
+typedef struct TypeSpec {
+    DataType base;
+    int depth;
+    int array;                  // element count, 0 when not an array, -1 for []
+    struct RecordType *record;
+} TypeSpec;
+
+/** A member of a struct or union. */
+typedef struct RecordField {
+    char *name;                 // NULL for an anonymous struct or union
+    DataType base;
+    int depth;                  // number of '*'
+    int array;                  // element count, 0 when not an array, -1 for []
+    struct RecordType *record;
+    int align;                  // from an aligned attribute, or 0
+    long offset;
+} RecordField;
+
+/** One operand of inline assembly: [name] "constraint" (value). */
+typedef struct AsmOperand {
+    char *name;                 // NULL when it has none
+    char *constraint;
+    struct ASTNode *value;
+} AsmOperand;
+
+typedef enum {
+    RECORD_STRUCT,              // or a union
+    RECORD_ARRAY,               // an array inside another one, or behind a pointer
+    RECORD_FUNCTION
+} RecordKind;
+
+/** A struct, union, array or function type. The parser owns these; the AST points at them. */
+typedef struct RecordType {
+    RecordKind kind;
+    TypeSpec inner;             // the whole array, or what a function returns
+    TypeSpec *params;           // of a function
+    int param_count;
+    bool is_variadic;
+    bool has_prototype;         // false for "()", which says nothing about the parameters
+    char *tag;                  // NULL when it has none
+    bool is_union;
+    bool complete;              // its members are known
+    RecordField *fields;
+    int field_count;
+    long size;
+    int align;
+    struct RecordType *next;
+} RecordType;
+
+/**
  * @brief AST Node structure
  *
  * Main AST node structure supporting both C and Objective-C constructs.
@@ -491,6 +557,20 @@ struct ASTNode {
     int array_size;              // element count, 0 when written as []
     bool is_static;
     bool is_variadic;            // function takes "..."
+    bool is_weak;                // weak attribute
+    bool is_extern;
+    bool is_inline;
+    bool is_used;                // called, or has the used attribute
+    char *section;               // from a section attribute, or NULL
+    char *register_name;         // of register int x asm("x0"), or NULL
+    struct ASTNode *next_declared;  // the next variable in "int a, b;" outside functions
+    int align;                   // from an aligned attribute, or 0
+    RecordType *record;          // the type, when it is a struct, union, array or function
+    RecordType *signature;       // the type of a declared function
+
+    // Where a value goes in the initializer list that holds it
+    char *init_field;            // .name = value
+    int init_index;              // [index] = value; one more than the index, 0 when not given
 
     // Add ARC metadata
     ARCInfo arc_info;
@@ -570,6 +650,11 @@ struct ASTNode {
         // its C escapes, like a string literal's.
         struct {
             char *code;
+            bool has_operands;              // written with a ':', so '%' is special in the code
+            struct AsmOperand *operands;    // the outputs come first
+            int operand_count, output_count;
+            char **clobbers;
+            int clobber_count;
         } asm_stmt;
 
         struct {
@@ -602,7 +687,8 @@ struct ASTNode {
         } unary_expr;
 
         struct {
-            char *function_name;
+            char *function_name;            // empty when callee is set
+            struct ASTNode *callee;         // a pointer to the function, or NULL
             struct ASTNode **arguments;
             int argument_count;
         } call_expr;
@@ -612,7 +698,8 @@ struct ASTNode {
         } identifier;
 
         struct {
-            int value;
+            long value;         // the bits, when the type is unsigned long
+            DataType type;      // int, unsigned int, long or unsigned long
         } number;
 
         struct {
@@ -754,6 +841,13 @@ struct ASTNode {
         } sizeof_expr;
 
         struct {
+            char *name;                  // NULL for case and default
+            struct ASTNode *low;         // NULL for default
+            struct ASTNode *high;        // for "case low ... high:"
+            struct ASTNode *statement;   // the labelled one; not used by goto
+        } label_stmt;
+
+        struct {
             DataType target_type;
             struct ASTNode *operand;
         } cast_expr;
@@ -811,6 +905,11 @@ typedef struct Lexer {
     size_t pos;
     size_t input_length;
     bool objc_mode;              // Enable Objective-C syntax
+    bool char_unsigned;          // Plain char is unsigned on the target
+    int va_list_kind;            // The target's va_list: 0 for char *, 1 for x86-64, 2 for arm64
+    int pack;                    // Set by #pragma pack, 0 when there is none
+    int pack_stack[32];
+    int pack_depth;
 } Lexer;
 
 /**
@@ -823,6 +922,12 @@ typedef struct Parser {
     bool has_error;
     char *error_message;
     bool objc_mode;              // Enable Objective-C parsing
+
+    struct TypeName *type_names; // typedef names, and variables that hide one
+    int type_name_count;
+    int type_name_capacity;
+    int type_scope_start;        // first entry of the current scope
+    RecordType *records;         // every struct and union type
 } Parser;
 
 /** CPU that kcc generates code for */
@@ -860,6 +965,7 @@ typedef struct CodeGenerator {
 // Utility function declarations
 const char* token_type_to_string(TokenType type);
 const char* data_type_to_string(DataType type);
+int data_type_size(DataType type);
 const char* ast_node_type_to_string(ASTNodeType type);
 const char* objc_method_type_to_string(ObjCMethodType type);
 DataType token_to_data_type(TokenType type);

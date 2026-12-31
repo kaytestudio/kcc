@@ -98,6 +98,7 @@ void preprocessor_set_target(Preprocessor *pp, KccTarget target) {
         preprocessor_define_macro(pp, "__linux__", "1");
     }
     preprocessor_define_macro(pp, "__LP64__", "1");
+    if (codegen_char_is_unsigned(target)) preprocessor_define_macro(pp, "__CHAR_UNSIGNED__", "1");
     for (int i = first; i < pp->macro_count; i++) pp->macros[i].is_predefined = true;
 }
 
@@ -347,13 +348,15 @@ static void expand_into(Preprocessor *pp, Text *out, const char *in, const Macro
             text_append(out, start, (size_t)(in - start));
             continue;
         }
-        if (!isalnum((unsigned char)*in) && *in != '_') {
+        bool is_number = isdigit((unsigned char)*in) || (*in == '.' && isdigit((unsigned char)in[1]));
+        if (!isalnum((unsigned char)*in) && *in != '_' && !is_number) {
             text_append(out, in++, 1);
             continue;
         }
 
-        bool is_name = !isdigit((unsigned char)*in);
-        while (isalnum((unsigned char)*in) || *in == '_') in++;
+        // In 1.e5f, neither e5f nor f is a name
+        bool is_name = !is_number;
+        while (isalnum((unsigned char)*in) || *in == '_' || (is_number && *in == '.')) in++;
         size_t length = (size_t)(in - start);
 
         char name[256];
@@ -549,7 +552,13 @@ bool preprocessor_process_directive(Preprocessor *pp, const char *line) {
         result = false;
     } else if (strcmp(directive, "warning") == 0) {
         preprocessor_warning(pp, "#warning %s", args);
-    } else if (strcmp(directive, "pragma") != 0) {
+    } else if (strcmp(directive, "pragma") == 0) {
+        // It has to stay where it is, so leave it to the lexer
+        if (args && strncmp(args, "pack", 4) == 0) {
+            preprocessor_append_output(pp, "#pragma ");
+            preprocessor_append_output(pp, args);
+        }
+    } else {
         preprocessor_error(pp, "Unknown directive: #%s", directive);
         result = false;
     }

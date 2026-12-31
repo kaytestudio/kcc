@@ -105,6 +105,29 @@ DataType token_to_data_type(TokenType type) {
     }
 }
 
+// Size in bytes of a number type, or 0 for any other type
+int data_type_size(DataType type) {
+    switch (type) {
+        case TYPE_CHAR:
+        case TYPE_SIGNED_CHAR:
+        case TYPE_UNSIGNED_CHAR:
+            return 1;
+        case TYPE_SHORT:
+        case TYPE_UNSIGNED_SHORT:
+            return 2;
+        case TYPE_INT:
+        case TYPE_UNSIGNED_INT:
+        case TYPE_FLOAT:
+            return 4;
+        case TYPE_LONG:
+        case TYPE_UNSIGNED_LONG:
+        case TYPE_DOUBLE:
+            return 8;
+        default:
+            return 0;
+    }
+}
+
 // Convert data type to string
 const char* data_type_to_string(DataType type) {
     switch (type) {
@@ -118,6 +141,18 @@ const char* data_type_to_string(DataType type) {
             return "char";
         case TYPE_LONG:
             return "long";
+        case TYPE_SHORT:
+            return "short";
+        case TYPE_SIGNED_CHAR:
+            return "signed char";
+        case TYPE_UNSIGNED_CHAR:
+            return "unsigned char";
+        case TYPE_UNSIGNED_SHORT:
+            return "unsigned short";
+        case TYPE_UNSIGNED_INT:
+            return "unsigned int";
+        case TYPE_UNSIGNED_LONG:
+            return "unsigned long";
         case TYPE_UNKNOWN:
         default:
             return "unknown";
@@ -149,6 +184,8 @@ const char* ast_node_type_to_string(ASTNodeType type) {
             return "break_statement";
         case AST_CONTINUE_STATEMENT:
             return "continue_statement";
+        case AST_MEMBER_ACCESS:
+            return "member_access";
         case AST_ASM_STATEMENT:
             return "asm_statement";
         case AST_BINARY_OP:
@@ -197,7 +234,7 @@ void ast_print(ASTNode *node, int indent) {
             }
             break;
         case AST_NUMBER_LITERAL:
-            printf(" (%d)", node->data.number.value);
+            printf(" (%ld)", node->data.number.value);
             break;
         case AST_STRING_LITERAL:
             if (node->data.string.value) {

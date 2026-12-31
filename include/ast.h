@@ -35,7 +35,7 @@ ASTNode *ast_create_binary_expr(TokenType operator, ASTNode *left, ASTNode *righ
 ASTNode *ast_create_unary_expr(TokenType operator, ASTNode *operand);
 ASTNode *ast_create_call_expr(const char *function_name);
 ASTNode *ast_create_identifier(const char *name);
-ASTNode *ast_create_number(int value);
+ASTNode *ast_create_number(long value, DataType type);
 ASTNode *ast_create_string(const char *value);
 ASTNode *ast_create_assignment(const char *variable, ASTNode *value);
 
@@ -110,4 +110,12 @@ ASTNode* ast_create_arc_var_decl(DataType type, const char* name,
                                  ASTNode* initializer, ARCQualifier qualifier);
 ASTNode* ast_create_bridge_cast(ARCBridgeCast bridge_type, ASTNode* operand,
                                 DataType target_type);
+// Types that need more than a base type, stars and one array size
+long type_spec_size(TypeSpec type);
+int type_spec_align(TypeSpec type);
+bool type_spec_same(TypeSpec a, TypeSpec b);
+RecordType *type_add(RecordType **list, RecordKind kind, TypeSpec inner);
+TypeSpec type_pointer_to(RecordType **list, TypeSpec type);
+void type_free_all(RecordType *list);
+
 #endif // AST_H

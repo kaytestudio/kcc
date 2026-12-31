@@ -20,7 +20,6 @@ DataType token_type_to_data_type(TokenType type);
 // Core parsing functions
 ASTNode *parser_parse_program(Parser *parser);
 ASTNode *parser_parse_declaration(Parser *parser);
-ASTNode *parser_parse_function(Parser *parser, DataType return_type, char *name);
 ASTNode *parser_parse_variable_declaration(Parser *parser, DataType var_type);
 
 // Helper functions for AST creation
@@ -101,7 +100,7 @@ ASTNode *ast_create_unary_expr(TokenType op, ASTNode *operand);
 ASTNode *ast_create_assignment(const char *variable, ASTNode *value);
 ASTNode *ast_create_call_expr(const char *function_name);
 ASTNode *ast_create_identifier(const char *name);
-ASTNode *ast_create_number(int value);
+ASTNode *ast_create_number(long value, DataType type);
 ASTNode *ast_create_string(const char *value);
 
 // Add these to parser.h
@@ -116,11 +115,6 @@ ASTNode *parser_parse_call_expression(Parser *parser, ASTNode *primary);
 // Add these to parser.h
 bool parser_is_type_specifier_extended(TokenType type);
 ASTNode *parser_parse_typedef(Parser *parser);
-ASTNode *parser_parse_struct(Parser *parser);
-ASTNode *parser_parse_union(Parser *parser);
-ASTNode *parser_parse_enum(Parser *parser);
-ASTNode *parser_parse_struct_member(Parser *parser);
-ASTNode *parser_parse_type_declaration(Parser *parser);
 ASTNode *parser_parse_declaration_extended(Parser *parser);
 // Objective-C AST creators (need to be implemented)
 ASTNode *ast_create_objc_interface(const char *class_name, const char *superclass_name);
