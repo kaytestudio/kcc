@@ -21,7 +21,7 @@ static void parser_parse_arguments(Parser *parser, ASTNode *call);
 // check they would be read as ordinary names.
 static bool parser_reject_reserved(Parser *parser) {
     static const char *reserved[] = {
-        "auto", "case", "default", "do", "double", "float", "goto",
+        "auto", "case", "default", "do", "goto",
         "inline", "restrict", "switch",
         "__attribute__", NULL
     };
@@ -47,7 +47,7 @@ typedef struct {
 typedef struct TypeName {
     char *name;
     TypeSpec type;
-    bool is_type;       // false for a variable that hides a typedef
+    bool is_type;       // false for a variable, which hides a typedef
     bool is_constant;   // an enum constant, with this value
     long value;
     bool is_open;       // its enum is still being read
@@ -96,10 +96,15 @@ static void parser_add_name(Parser *parser, const char *name, TypeSpec type, boo
     parser_push_name(parser, name, type, is_type);
 }
 
-// Notes a new variable or parameter if its name was a type's or an enum constant's until now
-static void parser_hide_type(Parser *parser, const char *name) {
+// Notes a new variable, parameter or function: its name can no longer be a type's or an enum constant's
+static void parser_add_variable(Parser *parser, const char *name, TypeSpec type) {
     TypeName *found = parser_find_name(parser, name);
-    if (found && (found->is_type || found->is_constant)) parser_add_name(parser, name, (TypeSpec){TYPE_UNKNOWN, 0, 0, NULL}, false);
+    if (found && found - parser->type_names >= parser->type_scope_start && !found->is_type && !found->is_constant) {
+        // Declared again: "extern int a[];" says less than "int a[3];"
+        if (type_spec_size(type) || !type_spec_size(found->type)) found->type = type;
+        return;
+    }
+    parser_add_name(parser, name, type, false);
 }
 
 typedef struct {
@@ -833,7 +838,7 @@ static ASTNode *parser_parse_parameters(Parser *parser, const char *name) {
         }
         if (type.base == TYPE_VOID && !type.depth && !type.record && !declarator.name &&
             !signature->param_count && parser_match(parser, TOKEN_RPAREN)) break;     // a typedef for void
-        if (declarator.name) parser_hide_type(parser, declarator.name);
+        if (declarator.name) parser_add_variable(parser, declarator.name, type);
         Attributes ignored = {0};
         parser_parse_attributes(parser, &ignored);
         ast_add_parameter(func, parser_create_parameter(type, declarator.name));
@@ -868,8 +873,10 @@ static ASTNode *parser_create_prototype(RecordType *signature, const char *name)
 static void parser_parse_body(Parser *parser, ASTNode *func) {
     TypeScope outer = parser_enter_scope(parser);
     for (int i = 0; i < func->data.function_decl.parameter_count; i++) {
-        const char *name = func->data.function_decl.parameters[i]->data.parameter.name;
-        if (name) parser_hide_type(parser, name);
+        ASTNode *param = func->data.function_decl.parameters[i];
+        const char *name = param->data.parameter.name;
+        TypeSpec type = {param->data.parameter.param_type, param->pointer_depth, 0, param->record};
+        if (name) parser_add_variable(parser, name, type);
     }
     func->data.function_decl.body = parser_parse_compound_statement(parser);
     parser_leave_scope(parser, outer);
@@ -887,7 +894,7 @@ static ASTNode *parser_parse_declarator(Parser *parser, TypeSpec type, TypeQuali
     }
     Attributes attributes = {0};
     bool has_parameters = node != NULL;
-    parser_hide_type(parser, declarator.name);
+    parser_add_variable(parser, declarator.name, type);
 
     if (parser_is_function_type(type)) {
         if (!node) node = parser_create_prototype(type.record, declarator.name);
@@ -1009,6 +1016,13 @@ static DataType parser_parse_integer_type(Parser *parser) {
         }
         parser_advance(parser);
     }
+    if (parser_match(parser, TOKEN_DOUBLE) || parser_match(parser, TOKEN_FLOAT)) {
+        bool is_long = longs == 1 && !ints && !chars && !shorts && !signeds && !unsigneds &&
+                       parser_match(parser, TOKEN_DOUBLE);
+        error_syntax(line, column, is_long ? "'long double' is not supported" : "These words do not make a type");
+        parser_advance(parser);
+        return TYPE_DOUBLE;
+    }
     if (ints > 1 || longs > 2 || chars > 1 || shorts > 1 || signeds + unsigneds > 1 ||
         (chars && (ints || longs || shorts)) || (shorts && longs)) {
         error_syntax(line, column, "These words do not make a type");
@@ -1025,6 +1039,12 @@ DataType parser_parse_type_specifier(Parser *parser) {
     DataType type = token_type_to_data_type(parser->current_token.type);
     if (type != TYPE_UNKNOWN) {
         parser_advance(parser);
+        if ((type == TYPE_DOUBLE || type == TYPE_FLOAT) && parser_is_integer_word(parser->current_token.type)) {
+            bool is_long = type == TYPE_DOUBLE && parser_match(parser, TOKEN_LONG);
+            error_syntax(parser->current_token.line, parser->current_token.column,
+                         is_long ? "'long double' is not supported" : "These words do not make a type");
+            while (parser_is_integer_word(parser->current_token.type)) parser_advance(parser);
+        }
         return type;
     }
 
@@ -1711,6 +1731,17 @@ ASTNode *parser_parse_objc_class_forward(Parser *parser) {
 static ASTNode *parser_parse_number(Parser *parser) {
     const char *text = parser->current_token.value;
     char *end;
+    bool hex = text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+    if (strpbrk(text, hex ? ".pP" : ".eE")) {
+        double number = strtod(text, &end);
+        bool is_float = *end == 'f' || *end == 'F';
+        if (*end == 'l' || *end == 'L') {
+            error_syntax(parser->current_token.line, parser->current_token.column, "'long double' is not supported");
+        } else if (end == text || end[is_float] || (hex && !strpbrk(text, "pP"))) {
+            error_syntax(parser->current_token.line, parser->current_token.column, "Unsupported number '%s'", text);
+        }
+        return is_float ? ast_create_float_literal(strtof(text, NULL)) : ast_create_double_literal(number);
+    }
     errno = 0;
     unsigned long value = strtoul(text, &end, 0);
     bool too_large = errno != 0;
@@ -1747,6 +1778,35 @@ static RecordField *parser_member_offset(RecordType *record, const char *name, l
     if (!field) return NULL;
     *offset += field->offset;
     return field->name ? field : parser_member_offset(field->record, name, offset);
+}
+
+// Finds the type of a variable, or of a member or element of one. Returns false
+// for any other expression; those are left to the code generator.
+static bool parser_variable_type(Parser *parser, ASTNode *node, TypeSpec *type) {
+    if (!node) return false;
+    if (node->type == AST_IDENTIFIER) {
+        TypeName *found = parser_find_name(parser, node->data.identifier.name);
+        if (!found || found->is_type || found->is_constant) return false;
+        *type = found->type;
+        return true;
+    }
+    bool is_member = node->type == AST_MEMBER_ACCESS, is_arrow = is_member && node->data.binary_expr.operator == TOKEN_ARROW;
+    ASTNode *base = is_member ? node->data.binary_expr.left :
+                    node->type == AST_ARRAY_ACCESS ? node->data.array_access.array_expr :
+                    node->type == AST_POINTER_DEREFERENCE ? node->data.pointer_deref.operand : NULL;
+    if (!parser_variable_type(parser, base, type)) return false;
+    if (!is_member || is_arrow) {
+        if (type->array) type->array = 0;
+        else if (type->depth) type->depth--;
+        else return false;
+        if (!type->depth && type->record && type->record->kind == RECORD_ARRAY) *type = type->record->inner;
+        if (!is_member) return true;
+    }
+    if (type->array || type->depth || !type->record || type->record->kind != RECORD_STRUCT) return false;
+    long offset = 0;
+    RecordField *field = parser_member_offset(type->record, node->data.binary_expr.right->data.identifier.name, &offset);
+    if (field) *type = (TypeSpec){field->base, field->depth, field->array, field->record};
+    return field != NULL;
 }
 
 // Parses offsetof(type, member.member[index])
@@ -2627,7 +2687,12 @@ ASTNode *parser_parse_unary_expression(Parser *parser) {
             node->line = line;
             node->column = column;
             node->data.sizeof_expr.operand = parser_parse_unary_expression(parser);
-            return node;
+            // Known already, so that it can be the size of an array
+            TypeSpec type;
+            long size = parser_variable_type(parser, node->data.sizeof_expr.operand, &type) ? type_spec_size(type) : 0;
+            if (!size) return node;
+            ast_destroy(node);
+            return ast_create_number(size, TYPE_UNSIGNED_LONG);
         }
         parser_advance(parser);
         TypeSpec type = parser_parse_type_name(parser);

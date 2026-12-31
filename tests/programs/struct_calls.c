@@ -33,6 +33,22 @@ extern change changes[2][2];
 long take(int a, struct twelve b, const char *kinds, ...);
 long take_list(const char *kinds, va_list *list);
 void forward(const char *format, ...);
+struct place { float x, y; };
+struct spot { float x, y, z; };
+struct rect { double x, y, w, h; };
+struct tagged { double value; int tag; };
+struct reading { int tag; float level; double value; };
+struct five { float v[5]; };
+struct nested { struct place a; union { float b; float c[2]; }; };
+struct rect grow(struct rect r, float by, int times, struct place at);
+struct place turn(struct place p, double by, struct spot s);
+struct tagged tag(struct tagged t, struct reading r, struct five f, struct nested n);
+float many_floats(float a, double b, float c, double d, float e, float f, struct place p, float g, struct spot s,
+                  double h, struct tagged t, float i, struct rect r, int j, struct place q, char k, float l, short m);
+double average(int count, ...);
+double take_floats(double a, struct place b, const char *kinds, ...);
+typedef double (*change_float)(float, double);
+extern change_float float_change;
 int run_changes(change (*table)[2], struct cells cells);
 
 #ifndef CALLER_ONLY
@@ -94,6 +110,51 @@ void forward(const char *format, ...) {
     va_end(list);
 }
 
+struct rect grow(struct rect r, float by, int times, struct place at) {
+    struct rect out = {r.x + at.x, r.y + at.y, r.w * by * times, r.h * by};
+    return out;
+}
+struct place turn(struct place p, double by, struct spot s) { return (struct place){-p.y * by + s.z, p.x + s.x - s.y}; }
+struct tagged tag(struct tagged t, struct reading r, struct five f, struct nested n) {
+    t.value += r.value + r.level + f.v[4] + n.a.y + n.c[1];
+    t.tag -= r.tag;
+    return t;
+}
+float many_floats(float a, double b, float c, double d, float e, float f, struct place p, float g, struct spot s,
+                  double h, struct tagged t, float i, struct rect r, int j, struct place q, char k, float l, short m) {
+    printf("%g %g %g %g %g %g %g %g %g %g %g %g %g ", a, b, c, d, e, f, p.x, p.y, g, s.x, s.y, s.z, h);
+    printf("%g %d %g %g %g %d %g %g %d %g %d\n", t.value, t.tag, i, r.x, r.h, j, q.x, q.y, k, l, m);
+    return a + m;
+}
+double average(int count, ...) {
+    va_list list;
+    double total = 0;
+    va_start(list, count);
+    for (int i = 0; i < count; i++) total += va_arg(list, double);
+    va_end(list);
+    return total / count;
+}
+double take_floats(double a, struct place b, const char *kinds, ...) {
+    va_list list;
+    va_start(list, kinds);
+    a += b.x + b.y;
+    for (; *kinds; kinds++) {
+        a *= 2;
+        if (*kinds == 'd') a += va_arg(list, double);
+        if (*kinds == 'i') a += va_arg(list, int);
+        if (*kinds == 'p') a += va_arg(list, struct place).y;
+        if (*kinds == 's') { struct spot s = va_arg(list, struct spot); a += s.x + s.y * s.z; }
+        if (*kinds == 'r') { struct rect r = va_arg(list, struct rect); a += r.x + r.y + r.w * r.h; }
+        if (*kinds == 't') { struct tagged t = va_arg(list, struct tagged); a += t.value * t.tag; }
+        if (*kinds == 'e') { struct reading r = va_arg(list, struct reading); a += r.value * r.level + r.tag; }
+        if (*kinds == 'f') a += va_arg(list, struct five).v[3];
+    }
+    va_end(list);
+    return a;
+}
+static double change_it(float a, double b) { return a * b; }
+change_float float_change = change_it;
+
 static struct cells add_cells(struct cells cells, int (*by)[2]) {
     cells.rows[1][2] += by[1][0];
     return cells;
@@ -139,6 +200,26 @@ int main(void) {
     printf("%ld\n", take(1, twelve, "optillswiptol", odd, pair, twelve, 4, 5L, 6L, seventeen, wire, 9, pair, twelve, odd, 13L));
     printf("%ld\n", take(1, twelve, "llpllwlps", 1L, 2L, pair, 3L, 4L, wire, 5L, pair, seventeen));
     forward("%d %s %ld %c %d %d %d %d %d %s\n", 1, "two", 3L, '4', 5, 6, 7, 8, 9, "ten");
+    struct place place = {1.5f, -2.25f};
+    struct spot spot = {3, 4.5f, 5.75f};
+    struct rect rect = {10, 20.5, 30.25, 40.125};
+    struct tagged tagged = {99.5, 12};
+    struct reading reading = {3, 0.5f, 8.25};
+    struct five five = {{1, 2, 3, 4.5f, 5.5f}};
+    struct nested nested = {{1, 2.5f}, {.c = {7, 8.5f}}};
+    rect = grow(rect, 1.5, 2, place);
+    place = turn(place, 3, spot);
+    tagged = tag(tagged, reading, five, nested);
+    printf("%g %g %g %g %g %g ", rect.x, rect.y, rect.w, rect.h, place.x, place.y);
+    printf("%g %d %g\n", tagged.value, tagged.tag, grow(rect, 2, 1, place).h);
+    printf("%g\n", many_floats(1, 2, 3, 4, 5, 6, place, 7, spot, 8, tagged, 9, rect, 10, place, 11, 12, 13));
+    printf("%g %g\n", average(3, 1.5, 2.5f, 3.0), average(11, 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.));
+    printf("%.17g\n", take_floats(0.5, place, "dipsrtef", 1.5, 2, place, spot, rect, tagged, reading, five));
+    printf("%.17g\n", take_floats(0.5, place, "ddddddrdsptidteteiiit", 1., 2., 3., 4., 5., 6., rect, 7., spot, place, tagged,
+                                  8, 9., tagged, reading, tagged, reading, 1, 2, 3, tagged));
+    printf("%.17g\n", take_floats(0.5, place, "ssesptp", spot, spot, reading, spot, place, tagged, place));
+    printf("%g\n", float_change(1.5, 2));
+    forward("%g %d %g %s %g %g %g %g %g %g %g\n", 1.5, 2, 2.5f, "three", 4., 5., 6., 7., 8., 9., 10.);
     struct cells cells = {1, {{2, 3, 4}, {5, 6, 7}}};
     int by[2][2] = {{0, 8}, {9}};
     printf("%d %d %d\n", run_changes(changes, cells), changes[1][1](cells, by).rows[1][2], changes[0][1] == 0);

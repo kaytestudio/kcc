@@ -105,7 +105,7 @@ DataType token_to_data_type(TokenType type) {
     }
 }
 
-// Size in bytes of an integer type, or 0 for any other type
+// Size in bytes of a number type, or 0 for any other type
 int data_type_size(DataType type) {
     switch (type) {
         case TYPE_CHAR:
@@ -117,9 +117,11 @@ int data_type_size(DataType type) {
             return 2;
         case TYPE_INT:
         case TYPE_UNSIGNED_INT:
+        case TYPE_FLOAT:
             return 4;
         case TYPE_LONG:
         case TYPE_UNSIGNED_LONG:
+        case TYPE_DOUBLE:
             return 8;
         default:
             return 0;

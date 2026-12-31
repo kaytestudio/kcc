@@ -249,6 +249,22 @@ ASTNode *ast_create_number(long value, DataType type) {
     return node;
 }
 
+ASTNode *ast_create_float_literal(float value) {
+    ASTNode *node = calloc(1, sizeof(ASTNode));
+    if (!node) return NULL;
+    node->type = AST_FLOAT_LITERAL;
+    node->data.float_literal.value = value;
+    return node;
+}
+
+ASTNode *ast_create_double_literal(double value) {
+    ASTNode *node = calloc(1, sizeof(ASTNode));
+    if (!node) return NULL;
+    node->type = AST_DOUBLE_LITERAL;
+    node->data.double_literal.value = value;
+    return node;
+}
+
 ASTNode *ast_create_string(const char *value) {
     ASTNode *node = calloc(1, sizeof(ASTNode));
     if (!node) return NULL;

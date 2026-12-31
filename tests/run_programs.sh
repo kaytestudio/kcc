@@ -26,6 +26,7 @@ fi
 
 for arch in $archs; do
     if [ "$(uname -s)" = Darwin ]; then cc="clang -arch $arch"; else cc=cc; fi
+    cc="$cc -ffp-contract=off"      # as kcc never joins a * b + c into one operation
     for source in "$tests"/programs/*.c; do
         name=$(basename "$source" .c)
         out="$work/$name-$arch"

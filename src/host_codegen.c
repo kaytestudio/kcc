@@ -88,6 +88,7 @@ typedef struct HostState {
     bool is_variadic;
     int saved_registers;    // where its argument registers are kept
     int named_registers;    // how many of them the named parameters use
+    int named_vectors;      // and how many vector registers
     int named_stack;        // bytes of named arguments on the caller's stack
 } HostState;
 
@@ -202,6 +203,11 @@ static CType element_type(CType type) {
 static bool is_pointer(CType type) { return type.ptr > 0 && !type.array; }
 static bool is_void(CType type) { return type.base == TYPE_VOID && type.ptr == 0; }
 
+/** float or double. Their values are kept as bits in x0 / rax, and only move to a vector register for arithmetic. */
+static bool is_floating(CType type) {
+    return !type.ptr && !type.array && !type.record && (type.base == TYPE_FLOAT || type.base == TYPE_DOUBLE);
+}
+
 static bool is_supported(CType type) {
     return type.base == TYPE_VOID || type.record || data_type_size(type.base) > 0;
 }
@@ -235,6 +241,8 @@ static DataType promote(DataType type) {
 static DataType common_type(DataType a, DataType b) {
     a = promote(a);
     b = promote(b);
+    if (a == TYPE_DOUBLE || b == TYPE_DOUBLE) return TYPE_DOUBLE;
+    if (a == TYPE_FLOAT || b == TYPE_FLOAT) return TYPE_FLOAT;
     if (a == TYPE_UNSIGNED_LONG || b == TYPE_UNSIGNED_LONG) return TYPE_UNSIGNED_LONG;
     if (a == TYPE_LONG || b == TYPE_LONG) return TYPE_LONG;
     if (a == TYPE_UNSIGNED_INT || b == TYPE_UNSIGNED_INT) return TYPE_UNSIGNED_INT;
@@ -600,6 +608,110 @@ static void emit_narrow(CodeGenerator *cg, CType type) {
     }
 }
 
+/** Moves bits between x0 / rax or x1 / rcx (`second`) and the vector register with the same number. */
+static void emit_move_bits(CodeGenerator *cg, bool second, DataType type, bool to_vector) {
+    bool wide = type == TYPE_DOUBLE;
+    char general[8], vector[8];
+    if (IS_ARM(cg)) {
+        snprintf(general, sizeof(general), "%c%d", wide ? 'x' : 'w', second);
+        snprintf(vector, sizeof(vector), "%c%d", wide ? 'd' : 's', second);
+        codegen_emit(cg, "    fmov %s, %s", to_vector ? vector : general, to_vector ? general : vector);
+    } else {
+        snprintf(general, sizeof(general), "%%%c%s", wide ? 'r' : 'e', second ? "cx" : "ax");
+        snprintf(vector, sizeof(vector), "%%xmm%d", second);
+        codegen_emit(cg, "    mov%c %s, %s", wide ? 'q' : 'd', to_vector ? general : vector, to_vector ? vector : general);
+    }
+}
+
+/** Converts the number in x0 / rax, or x1 / rcx if `second`, into d0 / s0 / xmm0 or register 1. Uses rdx. */
+static void emit_to_vector(CodeGenerator *cg, bool second, CType from, DataType to) {
+    int reg = second;
+    bool wide = to == TYPE_DOUBLE;
+    if (is_floating(from)) {
+        emit_move_bits(cg, second, from.base, true);
+        if (from.base == to) return;
+        if (IS_ARM(cg)) codegen_emit(cg, wide ? "    fcvt d%d, s%d" : "    fcvt s%d, d%d", reg, reg);
+        else codegen_emit(cg, "    %s %%xmm%d, %%xmm%d", wide ? "cvtss2sd" : "cvtsd2ss", reg, reg);
+        return;
+    }
+    // Smaller types were extended to 64 bits, so only unsigned long needs more
+    bool is_ulong = from.base == TYPE_UNSIGNED_LONG;
+    if (IS_ARM(cg)) {
+        codegen_emit(cg, "    %s %c%d, x%d", is_ulong ? "ucvtf" : "scvtf", wide ? 'd' : 's', reg, reg);
+        return;
+    }
+    const char *general = second ? "%rcx" : "%rax", *convert = wide ? "cvtsi2sdq" : "cvtsi2ssq";
+    int large = new_label(cg), done = new_label(cg);
+    if (is_ulong) {
+        codegen_emit(cg, "    testq %s, %s", general, general);
+        codegen_emit(cg, "    js %s%d", label_prefix(cg), large);
+    }
+    codegen_emit(cg, "    %s %s, %%xmm%d", convert, general, reg);
+    if (!is_ulong) return;
+    emit_jump(cg, done);
+    // Halve it, keeping the last bit so that it still rounds the same way
+    emit_label(cg, large);
+    codegen_emit(cg, "    movq %s, %%rdx", general);
+    codegen_emit(cg, "    shrq $1, %%rdx");
+    codegen_emit(cg, "    andl $1, %s", second ? "%ecx" : "%eax");
+    codegen_emit(cg, "    orq %s, %%rdx", general);
+    codegen_emit(cg, "    %s %%rdx, %%xmm%d", convert, reg);
+    codegen_emit(cg, "    %s %%xmm%d, %%xmm%d", wide ? "addsd" : "addss", reg, reg);
+    emit_label(cg, done);
+}
+
+/** Converts the number in x0 / rax from one type to another. Uses x86-64's rdx. */
+static void emit_convert(CodeGenerator *cg, CType from, CType to) {
+    if (is_floating(to)) {
+        if (is_floating(from) && from.base == to.base) return;
+        if (is_pointer(from) || is_record(from) || is_void(from)) return;       // already reported
+        emit_to_vector(cg, false, from, to.base);
+        emit_move_bits(cg, false, to.base, false);
+        return;
+    }
+    if (!is_floating(from)) {
+        emit_narrow(cg, to);
+        return;
+    }
+    if (is_void(to) || is_pointer(to) || is_record(to)) return;
+    if (IS_ARM(cg)) {
+        emit_move_bits(cg, false, from.base, true);
+        codegen_emit(cg, "    %s %c0, %c0", is_unsigned(cg, to) && scalar_size(to) >= 4 ? "fcvtzu" : "fcvtzs",
+                     scalar_size(to) == 8 ? 'x' : 'w', from.base == TYPE_DOUBLE ? 'd' : 's');
+        emit_narrow(cg, to);
+        return;
+    }
+    emit_to_vector(cg, false, from, TYPE_DOUBLE);       // which is exact
+    if (to.base != TYPE_UNSIGNED_LONG) {
+        codegen_emit(cg, "    cvttsd2siq %%xmm0, %%rax");
+        emit_narrow(cg, to);
+        return;
+    }
+    // The instruction is signed, so take 2^63 away from what doesn't fit
+    int large = new_label(cg), done = new_label(cg);
+    codegen_emit(cg, "    movabsq $0x43e0000000000000, %%rdx");
+    codegen_emit(cg, "    movq %%rdx, %%xmm1");
+    codegen_emit(cg, "    ucomisd %%xmm1, %%xmm0");
+    codegen_emit(cg, "    jae %s%d", label_prefix(cg), large);
+    codegen_emit(cg, "    cvttsd2siq %%xmm0, %%rax");
+    emit_jump(cg, done);
+    emit_label(cg, large);
+    codegen_emit(cg, "    subsd %%xmm1, %%xmm0");
+    codegen_emit(cg, "    cvttsd2siq %%xmm0, %%rax");
+    codegen_emit(cg, "    btcq $63, %%rax");
+    emit_label(cg, done);
+}
+
+/** Loads a floating-point constant. */
+static void emit_floating_const(CodeGenerator *cg, double value, DataType type) {
+    uint64_t bits = 0;
+    uint32_t half = 0;
+    float small = (float)value;
+    memcpy(&bits, &value, sizeof(bits));
+    memcpy(&half, &small, sizeof(half));
+    emit_const(cg, type == TYPE_FLOAT ? (long)half : (long)bits);
+}
+
 /** Multiplies x0 / rax by an element size. Uses x9. */
 static void emit_scale(CodeGenerator *cg, int size) {
     int shift = size_shift(size);
@@ -748,7 +860,7 @@ static CType gen_address(CodeGenerator *cg, ASTNode *node) {
             }
             push(cg);
             CType index = gen_value(cg, node->data.array_access.index_expr);
-            if (is_pointer(index)) fail(node, "An array index must be an integer");
+            if (is_pointer(index) || is_floating(index)) fail(node, "An array index must be an integer");
             emit_scale(cg, step_size(node, base));
             pop_second(cg);
             EMIT(cg, "add x0, x1, x0", "addq %rcx, %rax");
@@ -823,12 +935,85 @@ static CType gen_address(CodeGenerator *cg, ASTNode *node) {
     }
 }
 
+static void check_assignable(ASTNode *node, CType to, CType from, ASTNode *value);
+
+/** Evaluates a number or pointer and converts it to the type it is assigned to. */
+static void gen_converted(CodeGenerator *cg, ASTNode *node, ASTNode *value, CType type) {
+    CType from = gen_value(cg, value);
+    check_assignable(node, type, from, value);
+    emit_convert(cg, from, type);
+}
+
+/** Evaluates a condition: x0 / rax is 0 only if it is false. */
+static void gen_condition(CodeGenerator *cg, ASTNode *node) {
+    CType type = gen_value(cg, node);
+    // Without its sign bit, only a zero has no bits left
+    if (!is_floating(type)) return;
+    if (type.base == TYPE_DOUBLE) EMIT(cg, "lsl x0, x0, #1", "shlq $1, %rax");
+    else EMIT(cg, "lsl w0, w0, #1", "shll $1, %eax");
+}
+
+/** gen_operator for two numbers when at least one is a float or double. */
+static CType gen_floating_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType left, CType right) {
+    const CType int_type = make_type(TYPE_INT, 0);
+    if (is_pointer(left) || is_pointer(right)) {
+        fail(node, "Operator %s cannot be used with a pointer and a floating-point number", token_type_to_string(op));
+        return int_type;
+    }
+    CType result = make_type(common_type(left.base, right.base), 0);
+    bool wide = result.base == TYPE_DOUBLE;
+    const char *name = NULL, *arm_cond = NULL, *x86_cond = NULL;
+    bool swap = false;
+    // The conditions are the ones that are false when either side is not a number
+    switch (op) {
+        case TOKEN_PLUS:          name = "add"; break;
+        case TOKEN_MINUS:         name = "sub"; break;
+        case TOKEN_MULTIPLY:      name = "mul"; break;
+        case TOKEN_DIVIDE:        name = "div"; break;
+        case TOKEN_EQUAL:         arm_cond = "eq"; x86_cond = "e"; break;
+        case TOKEN_NOT_EQUAL:     arm_cond = "ne"; x86_cond = "ne"; break;
+        case TOKEN_LESS:          arm_cond = "mi"; x86_cond = "a"; swap = true; break;
+        case TOKEN_LESS_EQUAL:    arm_cond = "ls"; x86_cond = "ae"; swap = true; break;
+        case TOKEN_GREATER:       arm_cond = "gt"; x86_cond = "a"; break;
+        case TOKEN_GREATER_EQUAL: arm_cond = "ge"; x86_cond = "ae"; break;
+        default:
+            fail(node, "Operator %s cannot be used with a floating-point number", token_type_to_string(op));
+            return int_type;
+    }
+    emit_to_vector(cg, true, left, result.base);
+    emit_to_vector(cg, false, right, result.base);
+    if (name) {
+        if (IS_ARM(cg)) {
+            codegen_emit(cg, wide ? "    f%s d0, d1, d0" : "    f%s s0, s1, s0", name);
+            emit_move_bits(cg, false, result.base, false);
+        } else {
+            codegen_emit(cg, "    %s%s %%xmm0, %%xmm1", name, wide ? "sd" : "ss");
+            codegen_emit(cg, wide ? "    movq %%xmm1, %%rax" : "    movd %%xmm1, %%eax");
+        }
+        return result;
+    }
+    if (IS_ARM(cg)) {
+        codegen_emit(cg, wide ? "    fcmp d1, d0" : "    fcmp s1, s0");
+        codegen_emit(cg, "    cset x0, %s", arm_cond);
+        return int_type;
+    }
+    codegen_emit(cg, "    %s %%xmm%d, %%xmm%d", wide ? "ucomisd" : "ucomiss", swap, !swap);
+    codegen_emit(cg, "    set%s %%al", x86_cond);
+    if (op == TOKEN_EQUAL || op == TOKEN_NOT_EQUAL) {
+        codegen_emit(cg, "    set%s %%cl", op == TOKEN_EQUAL ? "np" : "p");
+        codegen_emit(cg, "    %s %%cl, %%al", op == TOKEN_EQUAL ? "andb" : "orb");
+    }
+    codegen_emit(cg, "    movzbl %%al, %%eax");
+    return int_type;
+}
+
 /**
  * Applies an operator to left (x1 / rcx) and right (x0 / rax).
  * The result is in x0 / rax.
  */
 static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType left, CType right) {
     const CType int_type = make_type(TYPE_INT, 0);
+    if (is_floating(left) || is_floating(right)) return gen_floating_operator(cg, node, op, left, right);
     bool left_ptr = is_pointer(left), right_ptr = is_pointer(right);
     CType result = int_type;
     bool is_shift = op == TOKEN_LEFT_SHIFT || op == TOKEN_RIGHT_SHIFT;
@@ -970,7 +1155,7 @@ static CType gen_logical(CodeGenerator *cg, ASTNode *node) {
     int short_circuit = new_label(cg), end = new_label(cg);
 
     for (int i = 0; i < 2; i++) {
-        gen_value(cg, i == 0 ? node->data.binary_expr.left : node->data.binary_expr.right);
+        gen_condition(cg, i == 0 ? node->data.binary_expr.left : node->data.binary_expr.right);
         if (!is_and) {
             // For ||, stop on a non-zero operand: invert, then test for zero.
             if (IS_ARM(cg)) {
@@ -1004,9 +1189,9 @@ static void check_assignable(ASTNode *node, CType to, CType from, ASTNode *value
     }
     bool zero = value && value->type == AST_NUMBER_LITERAL && value->data.number.value == 0;
     if (is_pointer(to) && !is_pointer(from) && !zero) {
-        fail(node, "Cannot convert an integer to a pointer");
+        fail(node, "Cannot convert %s to a pointer", is_floating(from) ? "a floating-point number" : "an integer");
     } else if (!is_pointer(to) && is_pointer(from)) {
-        fail(node, "Cannot convert a pointer to an integer");
+        fail(node, "Cannot convert a pointer to %s", is_floating(to) ? "a floating-point number" : "an integer");
     }
 }
 
@@ -1034,9 +1219,7 @@ static CType gen_assignment(CodeGenerator *cg, ASTNode *node) {
     }
 
     if (op == TOKEN_UNKNOWN) {
-        CType from = gen_value(cg, value);
-        check_assignable(node, type, from, value);
-        emit_narrow(cg, type);
+        gen_converted(cg, node, value, type);
         pop_second(cg);
         emit_store(cg, type);
         return type;
@@ -1054,7 +1237,7 @@ static CType gen_assignment(CodeGenerator *cg, ASTNode *node) {
     }
     CType result = gen_operator(cg, node, op, type, right);
     if (is_pointer(type) != is_pointer(result)) fail(node, "Invalid compound assignment");
-    emit_narrow(cg, type);
+    emit_convert(cg, result, type);
     if (node->data.assignment.is_postfix) {
         EMIT(cg, "ldr x2, [sp, #8]", "movq 8(%rsp), %rdx");
     }
@@ -1109,58 +1292,181 @@ static bool has_unaligned_member(CType type, long offset) {
     return false;
 }
 
-/** Structs that don't fit in two registers are returned through a pointer. */
+/** Part of a value that has a register of its own. */
+typedef struct {
+    bool is_vector;
+    int at, size;       // which bytes of the value it holds
+    int reg;
+} Piece;
+
+/**
+ * Finds the one floating-point type that all of a type's members have. Returns
+ * how many there are, 0 for an empty type, or -1 if they differ or are others.
+ */
+static int count_same_floating(CType type, DataType *base) {
+    if (type.array) {
+        int each = count_same_floating(element_type(type), base);
+        return type.array < 0 ? 0 : each < 0 ? -1 : each && type.array > 4 ? 5 : each * type.array;
+    }
+    if (is_floating(type)) {
+        if (*base != TYPE_UNKNOWN && *base != type.base) return -1;
+        *base = type.base;
+        return 1;
+    }
+    if (!is_record(type)) return -1;
+    int count = 0;
+    for (int i = 0; i < type.record->field_count; i++) {
+        int more = count_same_floating(field_type(&type.record->fields[i]), base);
+        if (more < 0) return -1;
+        count = !type.record->is_union ? count + more : more > count ? more : count;
+    }
+    return count;
+}
+
+/** Marks which of the two halves of a small struct hold anything but floating-point numbers. */
+static void find_integers(CType type, long offset, bool *is_integer) {
+    if (type.array) {
+        CType element = element_type(type);
+        for (int i = 0; i < type.array; i++) find_integers(element, offset + i * object_size(element), is_integer);
+    } else if (is_record(type)) {
+        for (int i = 0; i < type.record->field_count; i++) {
+            RecordField *field = &type.record->fields[i];
+            find_integers(field_type(field), offset + field->offset, is_integer);
+        }
+    } else if (!is_floating(type)) {
+        is_integer[offset / 8] = true;
+    }
+}
+
+/** Splits a value into the registers that hold it. Returns how many, or -1 if it has to be in memory. */
+static int split_value(CodeGenerator *cg, CType type, Piece *pieces) {
+    int size = scalar_size(type);
+    if (!is_record(type)) {
+        pieces[0] = (Piece){is_floating(type), 0, size, 0};
+        return 1;
+    }
+    if (IS_ARM(cg)) {
+        DataType base = TYPE_UNKNOWN;
+        int count = count_same_floating(type, &base);
+        if (count >= 1 && count <= 4 && size == count * data_type_size(base)) {
+            for (int i = 0; i < count; i++) {
+                pieces[i] = (Piece){true, i * data_type_size(base), data_type_size(base), 0};
+            }
+            return count;
+        }
+    }
+    if (size > 16 || (!IS_ARM(cg) && has_unaligned_member(type, 0))) return -1;
+    bool is_integer[2] = {IS_ARM(cg), IS_ARM(cg)};
+    if (!IS_ARM(cg)) find_integers(type, 0, is_integer);
+    int count = (size + 7) / 8;
+    for (int i = 0; i < count; i++) pieces[i] = (Piece){!is_integer[i], i * 8, 8, 0};
+    return count;
+}
+
+/** Structs that don't fit in registers are returned through a pointer. */
 static bool is_returned_in_memory(CodeGenerator *cg, CType type) {
-    return is_record(type) && (scalar_size(type) > 16 ||
-                               (!IS_ARM(cg) && has_unaligned_member(type, 0)));
+    Piece pieces[4];
+    return is_record(type) && split_value(cg, type, pieces) < 0;
+}
+
+/** Moves a piece of a value between its argument or result register and memory. */
+static void emit_piece(CodeGenerator *cg, Piece piece, bool is_result, bool load, const char *arm_base,
+                       const char *x86_base, int offset) {
+    static const char *arguments[] = {"di", "si", "dx", "cx", "8", "9"}, *results[] = {"ax", "dx"};
+    char reg[8];
+    offset += piece.at;
+    if (IS_ARM(cg)) {
+        const char *suffix = piece.size == 1 ? "b" : piece.size == 2 ? "h" : "";
+        char kind = piece.is_vector ? (piece.size == 8 ? 'd' : 's') : (piece.size == 8 ? 'x' : 'w');
+        codegen_emit(cg, "    %s%s %c%d, [%s, #%d]", load ? "ldr" : "str", suffix, kind, piece.reg, arm_base, offset);
+        return;
+    }
+    const char *op = piece.size == 1 ? "movb" : piece.size == 2 ? "movw" : piece.size == 4 ? "movl" : "movq";
+    if (piece.is_vector) {
+        op = piece.size == 8 ? "movq" : "movd";
+        snprintf(reg, sizeof(reg), "xmm%d", piece.reg);
+    } else {
+        const char *name = (is_result ? results : arguments)[piece.reg];
+        bool numbered = isdigit((unsigned char)*name), indexed = name[1] == 'i';
+        if (numbered) {
+            snprintf(reg, sizeof(reg), "r%s%s", name, piece.size == 1 ? "b" : piece.size == 2 ? "w" : piece.size == 4 ? "d" : "");
+        } else if (piece.size == 1) {
+            snprintf(reg, sizeof(reg), indexed ? "%sl" : "%.1sl", name);
+        } else {
+            snprintf(reg, sizeof(reg), "%s%s", piece.size == 8 ? "r" : piece.size == 4 ? "e" : "", name);
+        }
+    }
+    if (load) codegen_emit(cg, "    %s %d(%s), %%%s", op, offset, x86_base, reg);
+    else codegen_emit(cg, "    %s %%%s, %d(%s)", op, reg, offset, x86_base);
+}
+
+/** Numbers the registers that return a value. */
+static void number_results(Piece *pieces, int count) {
+    int integers = 0, vectors = 0;
+    for (int i = 0; i < count; i++) pieces[i].reg = pieces[i].is_vector ? vectors++ : integers++;
 }
 
 /** Where the calling convention puts an argument. */
 typedef struct {
-    int reg;            // its first register, or -1 when it is on the stack
+    int count;          // the registers it uses, or -1 when it is on the stack
+    Piece pieces[4];
     int offset;         // on the stack, from the start of the arguments
     bool by_address;    // a pointer to a copy is passed in its place
 } ArgPlace;
 
+/** How many argument registers of each kind are taken. */
+typedef struct {
+    int integers, vectors;
+} ArgRegisters;
+
 /**
- * Places the arguments of a call. `named` of them are not part of "...", and
- * the first `*used_regs` registers are taken; this adds the ones the arguments
- * use. Returns the stack space needed.
+ * Places the arguments of a call. `named` of them are not part of "...". The
+ * registers in `used` are taken; this adds the ones the arguments use. Returns
+ * the stack space needed.
  */
 static int place_arguments(CodeGenerator *cg, ASTNode *node, CType *types, int count, int named,
-                           int *used_regs, ArgPlace *places) {
-    int max_regs = IS_ARM(cg) ? 8 : 6, reg = *used_regs, cursor = 0;
+                           ArgRegisters *used, ArgPlace *places) {
+    int max_integers = IS_ARM(cg) ? 8 : 6, cursor = 0;
     for (int i = 0; i < count; i++) {
         CType type = types[i];
+        ArgPlace *place = &places[i];
         // Apple's arm64 ABI passes every variadic argument on the stack.
         bool stack_only = IS_ARM(cg) && IS_MACOS(cg) && i >= named;
-        int units = 1;
-        places[i] = (ArgPlace){-1, 0, false};
-        if (is_record(type)) {
-            if (type.record->align > 8) {
-                fail(node, "Passing a struct aligned to more than 8 bytes is not supported");
-            }
-            if (IS_ARM(cg) && scalar_size(type) > 16) {
-                places[i].by_address = true;
-                type = make_type(TYPE_VOID, 1);
-            } else {
-                units = (scalar_size(type) + 7) / 8;
-                if (!IS_ARM(cg) && is_returned_in_memory(cg, type)) stack_only = true;
-            }
+        *place = (ArgPlace){0};
+        if (is_record(type) && type.record->align > 8) {
+            fail(node, "Passing a struct aligned to more than 8 bytes is not supported");
         }
-        if (!stack_only && reg + units <= max_regs) {
-            places[i].reg = reg;
-            reg += units;
-        } else if (is_record(type)) {
-            cursor = (cursor + 7) & ~7;
-            places[i].offset = cursor;
-            cursor += units * 8;
-            if (IS_ARM(cg) && !stack_only) reg = max_regs;     // nothing after it uses them
+        int pieces = split_value(cg, type, place->pieces), integers = 0, vectors = 0;
+        if (pieces < 0 && IS_ARM(cg)) {
+            place->by_address = true;
+            type = make_type(TYPE_VOID, 1);
+            pieces = split_value(cg, type, place->pieces);
+        }
+        for (int j = 0; j < pieces; j++) {
+            if (place->pieces[j].is_vector) place->pieces[j].reg = used->vectors + vectors++;
+            else place->pieces[j].reg = used->integers + integers++;
+        }
+        if (pieces >= 0 && !stack_only && used->integers + integers <= max_integers && used->vectors + vectors <= 8) {
+            place->count = pieces;
+            used->integers += integers;
+            used->vectors += vectors;
+            continue;
+        }
+        place->count = -1;
+        if (!is_record(type)) {
+            place->offset = stack_arg_offset(cg, type, i >= named, &cursor);
         } else {
-            places[i].offset = stack_arg_offset(cg, type, i >= named, &cursor);
+            // Apple's arm64 ABI leaves no gaps between structs of floats
+            int slot = IS_ARM(cg) && IS_MACOS(cg) && i < named && vectors ? place->pieces[0].size : 8;
+            cursor = (cursor + slot - 1) / slot * slot;
+            place->offset = cursor;
+            cursor += (scalar_size(type) + slot - 1) / slot * slot;
+        }
+        if (IS_ARM(cg) && !stack_only) {        // nothing after it uses them
+            if (vectors) used->vectors = 8;
+            else used->integers = max_integers;
         }
     }
-    *used_regs = reg;
     return (cursor + 7) & ~7;
 }
 
@@ -1197,7 +1503,7 @@ static void gen_va_start(CodeGenerator *cg, ASTNode *node, ASTNode *list) {
     int stack = 16 + hs->named_stack;       // above the saved frame pointer and return address
     if (!IS_ARM(cg)) {
         codegen_emit(cg, "    movl $%d, (%%rax)", hs->named_registers * 8);
-        codegen_emit(cg, "    movl $48, 4(%%rax)");
+        codegen_emit(cg, "    movl $%d, 4(%%rax)", 48 + hs->named_vectors * 16);
         codegen_emit(cg, "    leaq %d(%%rbp), %%rcx", stack);
         codegen_emit(cg, "    movq %%rcx, 8(%%rax)");
         emit_local_address_in(cg, hs->saved_registers, 0, "%rcx");
@@ -1215,7 +1521,7 @@ static void gen_va_start(CodeGenerator *cg, ASTNode *node, ASTNode *list) {
     codegen_emit(cg, "    str x9, [x0, #16]");      // the end of the vector registers
     codegen_emit(cg, "    mov w9, #%d", -8 * (8 - hs->named_registers));
     codegen_emit(cg, "    str w9, [x0, #24]");
-    codegen_emit(cg, "    mov w9, #%d", cg->target.platform == KCC_PLATFORM_NONE ? 0 : -128);
+    codegen_emit(cg, "    mov w9, #%d", -16 * (8 - hs->named_vectors));
     codegen_emit(cg, "    str w9, [x0, #28]");
 }
 
@@ -1239,18 +1545,47 @@ static CType gen_va_arg(CodeGenerator *cg, ASTNode *node) {
         fail(node, "va_arg does not support this type");
         return make_type(TYPE_INT, 0);
     }
+    if (is_floating(type) && type.base == TYPE_FLOAT) {
+        fail(node, "A float is passed as a double, so va_arg needs double here");
+        return make_type(TYPE_INT, 0);
+    }
     if (!is_record(type) && scalar_size(type) < 4) {
         fail(node, "An argument this small is passed as an int, so va_arg needs int here");
         return make_type(TYPE_INT, 0);
     }
     if (!gen_va_list(cg, node, node->data.cast_expr.operand)) return type;
 
-    bool by_address = is_record(type) && IS_ARM(cg) && scalar_size(type) > 16;
-    bool on_stack = is_record(type) && !IS_ARM(cg) && is_returned_in_memory(cg, type);
+    Piece pieces[4];
+    int count = split_value(cg, type, pieces), vectors = 0;
+    for (int i = 0; i < count; i++) vectors += pieces[i].is_vector;
+    bool by_address = count < 0 && IS_ARM(cg), on_stack = count < 0 && !IS_ARM(cg);
     int slot = by_address ? 8 : (scalar_size(type) + 7) & ~7;
-    int stack = new_label(cg), done = new_label(cg);
+    int stack = new_label(cg), done = new_label(cg), joined = 0;
+    if (vectors && !(IS_ARM(cg) && IS_MACOS(cg))) {
+        // Its registers were not saved next to each other, so join them here
+        joined = add_local(cg, "", (CType){TYPE_LONG, 0, 4, NULL, false}, 8)->offset;
+    }
     if (!IS_ARM(cg)) {
-        if (!on_stack) {
+        if (vectors) {
+            int integers = count - vectors;
+            if (integers) {
+                codegen_emit(cg, "    cmpl $%d, (%%rax)", 48 - 8 * integers);
+                codegen_emit(cg, "    ja %s%d", label_prefix(cg), stack);
+            }
+            codegen_emit(cg, "    cmpl $%d, 4(%%rax)", 176 - 16 * vectors);
+            codegen_emit(cg, "    ja %s%d", label_prefix(cg), stack);
+            for (int i = 0; i < count; i++) {
+                int field = pieces[i].is_vector ? 4 : 0;
+                codegen_emit(cg, "    movl %d(%%rax), %%ecx", field);
+                codegen_emit(cg, "    addq 16(%%rax), %%rcx");
+                codegen_emit(cg, "    movq (%%rcx), %%rdx");
+                codegen_emit(cg, "    movq %%rdx, -%d(%%rbp)", joined - pieces[i].at);
+                codegen_emit(cg, "    addl $%d, %d(%%rax)", pieces[i].is_vector ? 16 : 8, field);
+            }
+            emit_local_address_in(cg, joined, 0, "%rcx");
+            emit_jump(cg, done);
+            emit_label(cg, stack);
+        } else if (!on_stack) {
             codegen_emit(cg, "    movl (%%rax), %%ecx");
             codegen_emit(cg, "    cmpl $%d, %%ecx", 48 - slot);
             codegen_emit(cg, "    ja %s%d", label_prefix(cg), stack);
@@ -1264,7 +1599,24 @@ static CType gen_va_arg(CodeGenerator *cg, ASTNode *node) {
         emit_label(cg, done);
         codegen_emit(cg, "    movq %%rcx, %%rax");
     } else {
-        if (!IS_MACOS(cg)) {
+        if (joined) {
+            codegen_emit(cg, "    ldrsw x9, [x0, #28]");
+            codegen_emit(cg, "    tbz x9, #63, %s%d", label_prefix(cg), stack);
+            codegen_emit(cg, "    add w10, w9, #%d", 16 * vectors);
+            codegen_emit(cg, "    str w10, [x0, #28]");
+            codegen_emit(cg, "    cmp w10, #0");
+            codegen_emit(cg, "    b.gt %s%d", label_prefix(cg), stack);
+            codegen_emit(cg, "    ldr x10, [x0, #16]");
+            codegen_emit(cg, "    add x10, x10, x9");
+            emit_local_address(cg, joined);
+            for (int i = 0; i < count; i++) {
+                char w = pieces[i].size == 8 ? 'x' : 'w';
+                codegen_emit(cg, "    ldr %c9, [x10, #%d]", w, 16 * i);
+                codegen_emit(cg, "    str %c9, [x0, #%d]", w, pieces[i].at);
+            }
+            emit_jump(cg, done);
+            emit_label(cg, stack);
+        } else if (!IS_MACOS(cg)) {
             // The offset is negative while there are registers left
             codegen_emit(cg, "    ldrsw x9, [x0, #24]");
             codegen_emit(cg, "    tbz x9, #63, %s%d", label_prefix(cg), stack);
@@ -1314,7 +1666,7 @@ static CType gen_atomic(CodeGenerator *cg, ASTNode *node, const char *operation)
     }
     type = pointed_type(type);
     if (is_record(type) || is_function(type) || type.array || is_void(type) || !is_supported(type) ||
-        type.unaligned || (is_pointer(type) && (adds || subtracts))) {
+        type.unaligned || is_floating(type) || (is_pointer(type) && (adds || subtracts))) {
         fail(node, "'%s' does not support this type", name);
         return fallback;
     }
@@ -1332,8 +1684,7 @@ static CType gen_atomic(CodeGenerator *cg, ASTNode *node, const char *operation)
     }
 
     push(cg);
-    check_assignable(node, type, gen_value(cg, args[1]), args[1]);
-    emit_narrow(cg, type);
+    gen_converted(cg, node, args[1], type);
     pop_second(cg);
     if (!IS_ARM(cg)) {
         if (subtracts) codegen_emit(cg, "    negq %%rax");
@@ -1403,8 +1754,7 @@ static bool gen_builtin(CodeGenerator *cg, ASTNode *node, CType *result) {
             fail(node, "'%s' takes 1 argument", name);
             return true;
         }
-        check_assignable(node, type, gen_value(cg, args[0]), args[0]);
-        emit_narrow(cg, type);
+        gen_converted(cg, node, args[0], type);
         bool wide = scalar_size(type) == 8;
         if (i == 0) EMIT(cg, "rev16 w0, w0", "rolw $8, %ax");
         else if (i == 2) EMIT(cg, "rev x0, x0", "bswapq %rax");
@@ -1430,7 +1780,6 @@ static bool gen_builtin(CodeGenerator *cg, ASTNode *node, CType *result) {
 }
 
 static CType gen_call(CodeGenerator *cg, ASTNode *node) {
-    static const char *x86_regs[] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
     HostState *hs = cg->host;
     const char *name = node->data.call_expr.function_name;
     int count = node->data.call_expr.argument_count;
@@ -1474,7 +1823,8 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
         signature = func->signature;
     }
     int named = count;          // arguments that are not part of "..."
-    bool variadic = false;
+    bool variadic = false, known = true;
+    DataType library_type = TYPE_UNKNOWN;       // what a library function without a prototype takes
     if (signature) {
         int params = signature->param_count;
         variadic = signature->is_variadic;
@@ -1502,12 +1852,14 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
         if (type == TYPE_POINTER) result = make_type(TYPE_VOID, 1);
         else if (type == TYPE_LONG_LONG) result = make_type(TYPE_LONG, 0);
         else result = make_type(type, 0);
-        if (!is_supported(result)) {
-            fail(node, "'%s' returns a floating-point value, which is not supported", name);
-            return make_type(TYPE_INT, 0);
+        // The ones from <math.h> take what they return, and the others no floating-point numbers
+        bool reads_text = strcmp(name, "atof") == 0 || strncmp(name, "strto", 5) == 0;
+        library_type = is_floating(result) && !reads_text ? result.base : TYPE_LONG;
+    } else {
+        known = false;
+        if (warn_once(hs, name)) {
+            fprintf(stderr, "Warning: '%s' is not declared; assuming it returns int\n", name);
         }
-    } else if (warn_once(hs, name)) {
-        fprintf(stderr, "Warning: '%s' is not declared; assuming it returns int\n", name);
     }
 
     // Evaluate left to right into 16-byte temporaries.
@@ -1520,7 +1872,19 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
                 fail(node, "The type of parameter %d of '%s' is not supported", i + 1, name);
             }
             check_assignable(args[i], want, types[i], args[i]);
-            emit_narrow(cg, want);
+            emit_convert(cg, types[i], want);
+            types[i] = want;
+        } else if (library_type != TYPE_UNKNOWN && i < named) {
+            CType want = make_type(library_type, 0);
+            if (is_floating(types[i]) || is_floating(want)) {
+                check_assignable(args[i], want, types[i], args[i]);
+                emit_convert(cg, types[i], want);
+                types[i] = want;
+            }
+        } else if (is_floating(types[i])) {
+            if (!known) fail(args[i], "'%s' must be declared before passing it a floating-point number", name);
+            CType want = make_type(TYPE_DOUBLE, 0);
+            emit_convert(cg, types[i], want);
             types[i] = want;
         }
         push(cg);
@@ -1531,18 +1895,18 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
     int result_slot = 0;
     if (is_record(result)) {
         CType slot = result;
-        if (!in_memory) slot = (CType){TYPE_LONG, 0, 2, NULL, false};
+        if (!in_memory) slot = (CType){TYPE_LONG, 0, 4, NULL, false};
         result_slot = add_local(cg, "", slot, 8)->offset;
     }
 
     ArgPlace places[MAX_CALL_ARGS];
     int copies[MAX_CALL_ARGS];
-    int used = in_memory && !IS_ARM(cg);
+    ArgRegisters used = {in_memory && !IS_ARM(cg), 0};
     int area = place_arguments(cg, node, types, count, named, &used, places);
     // Structs passed in registers or by address are first copied above the arguments.
     for (int i = 0; i < count; i++) {
         copies[i] = places[i].offset;
-        if (is_record(types[i]) && (places[i].reg >= 0 || places[i].by_address)) {
+        if (is_record(types[i]) && (places[i].count >= 0 || places[i].by_address)) {
             copies[i] = area;
             area += (scalar_size(types[i]) + 7) & ~7;
         }
@@ -1563,7 +1927,7 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
         emit_copy(cg, types[i]);
     }
     for (int i = 0; i < count; i++) {
-        if (places[i].reg >= 0 || (is_record(types[i]) && !places[i].by_address)) continue;
+        if (places[i].count >= 0 || (is_record(types[i]) && !places[i].by_address)) continue;
         int size = 8;
         if (IS_ARM(cg) && IS_MACOS(cg) && i < named && !is_record(types[i])) size = scalar_size(types[i]);
         if (IS_ARM(cg)) {
@@ -1581,17 +1945,15 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
         }
     }
     for (int i = 0; i < count; i++) {
-        int reg = places[i].reg;
-        if (reg < 0) continue;
-        if (places[i].by_address) {
-            emit_stack_address(cg, copies[i], reg, "");
+        if (places[i].count > 0 && places[i].by_address) {
+            emit_stack_address(cg, copies[i], places[i].pieces[0].reg, "");
             continue;
         }
-        int units = is_record(types[i]) ? (scalar_size(types[i]) + 7) / 8 : 1;
-        int from = is_record(types[i]) ? copies[i] : TEMP_OFFSET(i);
-        for (int unit = 0; unit < units; unit++) {
-            if (IS_ARM(cg)) codegen_emit(cg, "    ldr x%d, [sp, #%d]", reg + unit, from + unit * 8);
-            else codegen_emit(cg, "    movq %d(%%rsp), %s", from + unit * 8, x86_regs[reg + unit]);
+        for (int j = 0; j < places[i].count; j++) {
+            // Small integers were extended, and some platforms rely on that
+            if (!places[i].pieces[j].is_vector) places[i].pieces[j].size = 8;
+            emit_piece(cg, places[i].pieces[j], false, true, "sp", "%rsp",
+                       is_record(types[i]) ? copies[i] : TEMP_OFFSET(i));
         }
     }
     if (in_memory) emit_local_address_in(cg, result_slot, 8, "%rdi");
@@ -1600,25 +1962,28 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
     if (callee) {
         // Its address was kept below the temporaries
         codegen_emit(cg, IS_ARM(cg) ? "    ldr x16, [sp, #%d]" : "    movq %d(%%rsp), %%r11", area + 16 * count);
-        if (!IS_ARM(cg)) codegen_emit(cg, "    xorl %%eax, %%eax");
+        if (!IS_ARM(cg)) codegen_emit(cg, "    movl $%d, %%eax", used.vectors);
         EMIT(cg, "blr x16", "callq *%r11");
     } else if (IS_ARM(cg)) {
         codegen_emit(cg, "    bl %s%s", sym_prefix(cg), name);
     } else {
-        codegen_emit(cg, "    xorl %%eax, %%eax");  // no vector registers used, for variadics
+        codegen_emit(cg, "    movl $%d, %%eax", used.vectors);      // variadic functions need to know
         codegen_emit(cg, "    callq %s%s%s", sym_prefix(cg), name, IS_MACOS(cg) ? "" : "@PLT");
     }
     emit_reserve_stack(cg, -(area + 16 * (count + (callee != NULL))));
 
     if (is_record(result)) {
         if (!in_memory) {
+            Piece pieces[4];
+            int parts = split_value(cg, result, pieces);
+            number_results(pieces, parts);
             emit_local_address_in(cg, result_slot, 10, "%rcx");
-            EMIT(cg, "stp x0, x1, [x10]", "movq %rax, (%rcx)");
-            if (!IS_ARM(cg)) codegen_emit(cg, "    movq %%rdx, 8(%%rcx)");
+            for (int i = 0; i < parts; i++) emit_piece(cg, pieces[i], true, false, "x10", "%rcx", 0);
         }
         emit_local_address(cg, result_slot);
     }
-    emit_narrow(cg, result);
+    if (is_floating(result)) emit_move_bits(cg, false, result.base, false);
+    else emit_narrow(cg, result);
     return result;
 }
 
@@ -1690,77 +2055,160 @@ static long convert_const(bool char_unsigned, long value, DataType type) {
     return zero ? (long)(bits >> shift) : (long)((int64_t)bits >> shift);
 }
 
+/** A constant: `number` if its type is float or double, or else `value`. */
+typedef struct {
+    DataType type;
+    long value;
+    double number;
+} Constant;
+
+static bool is_floating_base(DataType type) { return type == TYPE_FLOAT || type == TYPE_DOUBLE; }
+
+static double constant_number(Constant a) {
+    return is_floating_base(a.type) ? a.number : a.type == TYPE_UNSIGNED_LONG ? (double)(uint64_t)a.value : (double)a.value;
+}
+
+/** Converts a constant to another number type. Fails if it doesn't fit in an integer. */
+static bool convert_constant(bool char_unsigned, Constant *a, DataType type) {
+    if (is_floating_base(type)) {
+        if (type == TYPE_FLOAT) {
+            // From a long directly, as going through double could round twice
+            a->number = is_floating_base(a->type) ? (float)a->number :
+                        a->type == TYPE_UNSIGNED_LONG ? (float)(uint64_t)a->value : (float)a->value;
+        } else {
+            a->number = constant_number(*a);
+        }
+    } else if (is_floating_base(a->type)) {
+        if (type == TYPE_UNSIGNED_LONG && a->number >= 0x1p63 && a->number < 0x1p64) {
+            a->value = (long)(uint64_t)a->number;
+        } else if (a->number >= -0x1p63 && a->number < 0x1p63) {
+            a->value = (long)a->number;
+        } else {
+            return false;
+        }
+        long fits = convert_const(char_unsigned, a->value, type);
+        if (fits != a->value) return false;
+    } else {
+        a->value = convert_const(char_unsigned, a->value, type);
+    }
+    a->type = type;
+    return true;
+}
+
 /**
- * Evaluates an integer constant expression. `cg` is NULL while parsing, when
- * the size of an expression can't be known yet.
+ * Evaluates a constant expression. `cg` is NULL while parsing, when the size
+ * of an expression can't be known yet.
  */
-static bool const_value(CodeGenerator *cg, bool char_unsigned, ASTNode *node, long *value, DataType *type) {
-    long a, b, result;
-    DataType left, right;
+static bool const_number(CodeGenerator *cg, bool char_unsigned, ASTNode *node, Constant *out) {
+    Constant left, right;
     if (!node) return false;
     if (node->type == AST_NUMBER_LITERAL) {
-        *value = node->data.number.value;
-        *type = node->data.number.type;
+        *out = (Constant){node->data.number.type, node->data.number.value, 0};
+        return true;
+    }
+    if (node->type == AST_FLOAT_LITERAL || node->type == AST_DOUBLE_LITERAL) {
+        bool small = node->type == AST_FLOAT_LITERAL;
+        *out = (Constant){small ? TYPE_FLOAT : TYPE_DOUBLE, 0,
+                          small ? node->data.float_literal.value : node->data.double_literal.value};
         return true;
     }
     if (node->type == AST_CAST_EXPR && !node->pointer_depth &&
         data_type_size(node->data.cast_expr.target_type) &&
-        const_value(cg, char_unsigned, node->data.cast_expr.operand, &a, &left)) {
-        *type = node->data.cast_expr.target_type;
-        *value = convert_const(char_unsigned, a, *type);
-        return true;
+        const_number(cg, char_unsigned, node->data.cast_expr.operand, &left)) {
+        *out = left;
+        return convert_constant(char_unsigned, out, node->data.cast_expr.target_type);
     }
-    if (node->type == AST_UNARY_OP && const_value(cg, char_unsigned, node->data.unary_expr.operand, &a, &left)) {
-        *type = promote(left);
-        switch (node->data.unary_expr.operator) {
-            case TOKEN_MINUS:       result = (long)(0 - (uint64_t)a); break;
-            case TOKEN_NOT:         result = !a; *type = TYPE_INT; break;
-            case TOKEN_BITWISE_NOT: result = ~a; break;
-            default: return false;
+    if (node->type == AST_UNARY_OP && const_number(cg, char_unsigned, node->data.unary_expr.operand, &left)) {
+        TokenType op = node->data.unary_expr.operator;
+        bool floating = is_floating_base(left.type);
+        *out = (Constant){promote(left.type), 0, -left.number};
+        if (op == TOKEN_NOT) {
+            *out = (Constant){TYPE_INT, floating ? !left.number : !left.value, 0};
+            return true;
         }
-        *value = convert_const(char_unsigned, result, *type);
+        if (floating) return op == TOKEN_MINUS;
+        if (op != TOKEN_MINUS && op != TOKEN_BITWISE_NOT) return false;
+        out->value = convert_const(char_unsigned, op == TOKEN_MINUS ? (long)(0 - (uint64_t)left.value) : ~left.value,
+                                   out->type);
         return true;
     }
     if (node->type == AST_SIZEOF_EXPR && cg) {
-        *value = size_of(cg, node);
-        *type = TYPE_UNSIGNED_LONG;
+        *out = (Constant){TYPE_UNSIGNED_LONG, size_of(cg, node), 0};
         return true;
     }
     if (node->type == AST_TERNARY_OP) {
-        long other;
-        if (!const_value(cg, char_unsigned, node->data.if_stmt.condition, &result, &left) ||
-            !const_value(cg, char_unsigned, node->data.if_stmt.then_stmt, &a, &left) ||
-            !const_value(cg, char_unsigned, node->data.if_stmt.else_stmt, &other, &right)) return false;
-        *type = common_type(left, right);
-        *value = convert_const(char_unsigned, result ? a : other, *type);
-        return true;
+        Constant test;
+        if (!const_number(cg, char_unsigned, node->data.if_stmt.condition, &test) ||
+            !const_number(cg, char_unsigned, node->data.if_stmt.then_stmt, &left) ||
+            !const_number(cg, char_unsigned, node->data.if_stmt.else_stmt, &right)) return false;
+        *out = (is_floating_base(test.type) ? test.number != 0 : test.value != 0) ? left : right;
+        return convert_constant(char_unsigned, out, common_type(left.type, right.type));
     }
     if (node->type != AST_BINARY_OP ||
-        !const_value(cg, char_unsigned, node->data.binary_expr.left, &a, &left) ||
-        !const_value(cg, char_unsigned, node->data.binary_expr.right, &b, &right)) {
+        !const_number(cg, char_unsigned, node->data.binary_expr.left, &left) ||
+        !const_number(cg, char_unsigned, node->data.binary_expr.right, &right)) {
         return false;
     }
 
     TokenType op = node->data.binary_expr.operator;
-    if (op == TOKEN_LEFT_SHIFT || op == TOKEN_RIGHT_SHIFT) {
-        *type = promote(left);
-        if (b < 0 || b >= 8 * data_type_size(*type)) return false;
-        if (op == TOKEN_LEFT_SHIFT) result = (long)((uint64_t)a << b);
-        else result = *type == TYPE_UNSIGNED_LONG ? (long)((uint64_t)a >> b) : a >> b;
-        *value = convert_const(char_unsigned, result, *type);
-        return true;
-    }
-
     if (op == TOKEN_AND || op == TOKEN_OR) {
-        *type = TYPE_INT;
-        *value = op == TOKEN_AND ? a && b : a || b;
+        bool x = is_floating_base(left.type) ? left.number != 0 : left.value != 0;
+        bool y = is_floating_base(right.type) ? right.number != 0 : right.value != 0;
+        *out = (Constant){TYPE_INT, op == TOKEN_AND ? x && y : x || y, 0};
         return true;
     }
 
-    *type = common_type(left, right);
-    a = convert_const(char_unsigned, a, *type);
-    b = convert_const(char_unsigned, b, *type);
+    DataType type = common_type(left.type, right.type);
+    if (is_floating_base(type)) {
+        convert_constant(char_unsigned, &left, type);
+        convert_constant(char_unsigned, &right, type);
+        double x = left.number, y = right.number, result;
+        *out = (Constant){TYPE_INT, 0, 0};
+        switch (op) {
+            case TOKEN_PLUS:          result = x + y; break;
+            case TOKEN_MINUS:         result = x - y; break;
+            case TOKEN_MULTIPLY:      result = x * y; break;
+            case TOKEN_DIVIDE:        result = x / y; break;
+            case TOKEN_EQUAL:         out->value = x == y; return true;
+            case TOKEN_NOT_EQUAL:     out->value = x != y; return true;
+            case TOKEN_LESS:          out->value = x < y; return true;
+            case TOKEN_LESS_EQUAL:    out->value = x <= y; return true;
+            case TOKEN_GREATER:       out->value = x > y; return true;
+            case TOKEN_GREATER_EQUAL: out->value = x >= y; return true;
+            default: return false;
+        }
+        // One float operation done in double rounds to the same float
+        *out = (Constant){type, 0, type == TYPE_FLOAT ? (float)result : result};
+        return true;
+    }
+
+    long a = left.value, b = right.value, result;
+    if (op == TOKEN_LEFT_SHIFT || op == TOKEN_RIGHT_SHIFT) {
+        type = promote(left.type);
+        if (b < 0 || b >= 8 * data_type_size(type)) return false;
+        if (op == TOKEN_LEFT_SHIFT) result = (long)((uint64_t)a << b);
+        else result = type == TYPE_UNSIGNED_LONG ? (long)((uint64_t)a >> b) : a >> b;
+        *out = (Constant){type, convert_const(char_unsigned, result, type), 0};
+        return true;
+    }
+
+    a = convert_const(char_unsigned, a, type);
+    b = convert_const(char_unsigned, b, type);
     uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
+    bool is_ulong = type == TYPE_UNSIGNED_LONG, compares = true;
+    switch (op) {
+        case TOKEN_EQUAL:         result = a == b; break;
+        case TOKEN_NOT_EQUAL:     result = a != b; break;
+        case TOKEN_LESS:          result = is_ulong ? ua < ub : a < b; break;
+        case TOKEN_LESS_EQUAL:    result = is_ulong ? ua <= ub : a <= b; break;
+        case TOKEN_GREATER:       result = is_ulong ? ua > ub : a > b; break;
+        case TOKEN_GREATER_EQUAL: result = is_ulong ? ua >= ub : a >= b; break;
+        default: compares = false; break;
+    }
+    if (compares) {
+        *out = (Constant){TYPE_INT, result, 0};
+        return true;
+    }
     switch (op) {
         case TOKEN_PLUS:        result = (long)(ua + ub); break;
         case TOKEN_MINUS:       result = (long)(ua - ub); break;
@@ -1771,30 +2219,24 @@ static bool const_value(CodeGenerator *cg, bool char_unsigned, ASTNode *node, lo
         case TOKEN_DIVIDE:
         case TOKEN_MODULO:
             if (!b) return false;
-            if (*type == TYPE_UNSIGNED_LONG) result = (long)(op == TOKEN_DIVIDE ? ua / ub : ua % ub);
+            if (is_ulong) result = (long)(op == TOKEN_DIVIDE ? ua / ub : ua % ub);
             else if (b == -1) result = op == TOKEN_DIVIDE ? (long)(0 - ua) : 0;    // LONG_MIN / -1 traps
             else result = op == TOKEN_DIVIDE ? a / b : a % b;
             break;
-        case TOKEN_EQUAL:       *value = a == b; *type = TYPE_INT; return true;
-        case TOKEN_NOT_EQUAL:   *value = a != b; *type = TYPE_INT; return true;
-        case TOKEN_LESS:
-        case TOKEN_GREATER_EQUAL:
-            result = *type == TYPE_UNSIGNED_LONG ? ua < ub : a < b;
-            *value = op == TOKEN_LESS ? result : !result;
-            *type = TYPE_INT;
-            return true;
-        case TOKEN_GREATER:
-        case TOKEN_LESS_EQUAL:
-            result = *type == TYPE_UNSIGNED_LONG ? ua > ub : a > b;
-            *value = op == TOKEN_GREATER ? result : !result;
-            *type = TYPE_INT;
-            return true;
         default: return false;
     }
-    *value = convert_const(char_unsigned, result, *type);
+    *out = (Constant){type, convert_const(char_unsigned, result, type), 0};
     return true;
 }
 
+/** Evaluates an integer constant expression. */
+static bool const_value(CodeGenerator *cg, bool char_unsigned, ASTNode *node, long *value, DataType *type) {
+    Constant constant;
+    if (!const_number(cg, char_unsigned, node, &constant) || is_floating_base(constant.type)) return false;
+    *value = constant.value;
+    *type = constant.type;
+    return true;
+}
 
 bool codegen_const_value(ASTNode *node, bool char_unsigned, long *value, DataType *type) {
     return const_value(NULL, char_unsigned, node, value, type);
@@ -2001,6 +2443,7 @@ static void gen_local_initializer(CodeGenerator *cg, CType type, ASTNode *init, 
         }
         CType from = gen_object(cg, item->value);
         check_assignable(item->value, item->type, from, item->value);
+        if (!is_record(item->type)) emit_convert(cg, from, item->type);
         emit_local_address_in(cg, at, 1, "%rcx");
         // The object itself is aligned, so only its members' offsets matter.
         item->type.unaligned = item->offset % type_align(item->type) != 0;
@@ -2043,7 +2486,7 @@ static CType gen_compound_literal(CodeGenerator *cg, ASTNode *node) {
         ASTNode *value = init->data.array_literal.element_count == 1 ?
                          init->data.array_literal.elements[0] : NULL;
         if (!value) fail(node, "A single value is needed here");
-        check_assignable(node, type, gen_value(cg, value), value);
+        gen_converted(cg, node, value, type);
         emit_local_address_in(cg, offset, 1, "%rcx");
         emit_store(cg, type);
     }
@@ -2074,6 +2517,14 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
         case AST_NUMBER_LITERAL:
             emit_const(cg, node->data.number.value);
             return make_type(node->data.number.type, 0);
+
+        case AST_FLOAT_LITERAL:
+            emit_floating_const(cg, node->data.float_literal.value, TYPE_FLOAT);
+            return make_type(TYPE_FLOAT, 0);
+
+        case AST_DOUBLE_LITERAL:
+            emit_floating_const(cg, node->data.double_literal.value, TYPE_DOUBLE);
+            return make_type(TYPE_DOUBLE, 0);
 
         case AST_STRING_LITERAL: {
             char name[32];
@@ -2112,9 +2563,15 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
                 return int_type;
             }
             if (!is_supported(type)) fail(node, "Casting to this type is not supported");
-            if (is_void(type)) gen_expr(cg, node->data.cast_expr.operand);
-            else gen_value(cg, node->data.cast_expr.operand);
-            emit_narrow(cg, type);
+            if (is_void(type)) {
+                gen_expr(cg, node->data.cast_expr.operand);
+                return type;
+            }
+            CType from = gen_value(cg, node->data.cast_expr.operand);
+            if ((is_floating(type) && is_pointer(from)) || (is_pointer(type) && is_floating(from))) {
+                fail(node, "Cannot cast between a pointer and a floating-point number");
+            }
+            emit_convert(cg, from, type);
             return type;
         }
 
@@ -2132,9 +2589,9 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
             return gen_va_arg(cg, node);
 
         case AST_UNARY_OP: {
-            CType type = gen_value(cg, node->data.unary_expr.operand);
             TokenType op = node->data.unary_expr.operator;
             if (op == TOKEN_NOT) {
+                gen_condition(cg, node->data.unary_expr.operand);
                 if (IS_ARM(cg)) {
                     codegen_emit(cg, "    cmp x0, #0");
                     codegen_emit(cg, "    cset x0, eq");
@@ -2145,9 +2602,20 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
                 }
                 return int_type;
             }
+            CType type = gen_value(cg, node->data.unary_expr.operand);
             if (is_pointer(type)) {
                 fail(node, "Operator %s cannot be used with a pointer", token_type_to_string(op));
                 return int_type;
+            }
+            if (is_floating(type)) {
+                if (op != TOKEN_MINUS) {
+                    fail(node, "Operator %s cannot be used with a floating-point number", token_type_to_string(op));
+                } else if (type.base == TYPE_DOUBLE) {
+                    EMIT(cg, "eor x0, x0, #0x8000000000000000", "btcq $63, %rax");
+                } else {
+                    EMIT(cg, "eor w0, w0, #0x80000000", "btcl $31, %eax");
+                }
+                return type;
             }
             if (op == TOKEN_MINUS) EMIT(cg, "neg x0, x0", "negq %rax");
             else if (op == TOKEN_BITWISE_NOT) EMIT(cg, "mvn x0, x0", "notq %rax");
@@ -2172,14 +2640,29 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
         }
 
         case AST_TERNARY_OP: {
-            int other = new_label(cg), end = new_label(cg);
-            gen_value(cg, node->data.if_stmt.condition);
+            int other = new_label(cg), first = new_label(cg), end = new_label(cg);
+            gen_condition(cg, node->data.if_stmt.condition);
             emit_jump_if_zero(cg, other);
             CType a = gen_expr(cg, node->data.if_stmt.then_stmt);
-            emit_jump(cg, end);
+            emit_jump(cg, first);
             emit_label(cg, other);
             CType b = gen_expr(cg, node->data.if_stmt.else_stmt);
-            emit_label(cg, end);
+            bool has_void = is_void(a) || is_void(b);
+            if (!has_void && (is_floating(a) || is_floating(b))) {
+                // Each branch needs a conversion of its own, now that both types are known
+                if (is_pointer(a) || is_pointer(b) || is_record(a) || is_record(b)) {
+                    fail(node, "The two values of this ?: do not match");
+                    return int_type;
+                }
+                CType type = make_type(common_type(a.base, b.base), 0);
+                emit_convert(cg, b, type);
+                emit_jump(cg, end);
+                emit_label(cg, first);
+                emit_convert(cg, a, type);
+                emit_label(cg, end);
+                return type;
+            }
+            emit_label(cg, first);
             if (is_record(a) || is_record(b)) {
                 check_assignable(node, a, b, NULL);
                 a.unaligned |= b.unaligned;
@@ -2321,6 +2804,7 @@ static void gen_local(CodeGenerator *cg, ASTNode *node) {
     }
     CType from = gen_object(cg, init);
     check_assignable(node, type, from, init);
+    if (!is_record(type)) emit_convert(cg, from, type);
     emit_local_address_in(cg, offset, 1, "%rcx");
     if (is_record(type)) {
         type.unaligned = from.unaligned;
@@ -2430,7 +2914,7 @@ static void gen_switch(CodeGenerator *cg, ASTNode *node) {
     HostState *hs = cg->host;
     int choose = new_label(cg), end = new_label(cg);
     CType type = gen_value(cg, node->data.while_stmt.condition);
-    if (is_pointer(type)) {
+    if (is_pointer(type) || is_floating(type)) {
         fail(node, "The value of a switch must be an integer");
         return;
     }
@@ -2545,15 +3029,14 @@ static void gen_return_record(CodeGenerator *cg, bool unaligned) {
         return;
     }
     // Copy it first: reading whole registers could run past its end.
-    CType pair = {TYPE_LONG, 0, 2, NULL, false};
-    emit_local_address_in(cg, add_local(cg, "", pair, 8)->offset, 1, "%rcx");
+    CType space = {TYPE_LONG, 0, 4, NULL, false};
+    emit_local_address_in(cg, add_local(cg, "", space, 8)->offset, 1, "%rcx");
     emit_copy(cg, type);
-    if (IS_ARM(cg)) {
-        codegen_emit(cg, "    ldp x0, x1, [x0]");
-    } else {
-        codegen_emit(cg, "    movq 8(%%rax), %%rdx");
-        codegen_emit(cg, "    movq (%%rax), %%rax");
-    }
+    Piece pieces[4];
+    int count = split_value(cg, type, pieces);
+    number_results(pieces, count);
+    EMIT(cg, "mov x9, x0", "movq %rax, %rcx");       // not one that returns a value
+    for (int i = 0; i < count; i++) emit_piece(cg, pieces[i], true, true, "x9", "%rcx", 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2951,7 +3434,7 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
                 CType from = gen_object(cg, value);
                 check_assignable(node, hs->return_type, from, value);
                 if (is_record(hs->return_type)) gen_return_record(cg, from.unaligned);
-                emit_narrow(cg, hs->return_type);
+                else emit_convert(cg, from, hs->return_type);
             } else if (!is_void(hs->return_type)) {
                 fail(node, "This function must return a value");
             }
@@ -2961,7 +3444,7 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
 
         case AST_IF_STATEMENT: {
             int other = new_label(cg), end = new_label(cg);
-            gen_value(cg, node->data.if_stmt.condition);
+            gen_condition(cg, node->data.if_stmt.condition);
             emit_jump_if_zero(cg, other);
             gen_stmt(cg, node->data.if_stmt.then_stmt);
             emit_jump(cg, end);
@@ -2974,7 +3457,7 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
         case AST_WHILE_STATEMENT: {
             int start = new_label(cg), end = new_label(cg);
             emit_label(cg, start);
-            gen_value(cg, node->data.while_stmt.condition);
+            gen_condition(cg, node->data.while_stmt.condition);
             emit_jump_if_zero(cg, end);
             if (enter_loop(cg, node, end, start)) {
                 gen_stmt(cg, node->data.while_stmt.body);
@@ -2993,7 +3476,7 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
                 hs->loop_depth--;
             }
             emit_label(cg, next);
-            gen_value(cg, node->data.while_stmt.condition);
+            gen_condition(cg, node->data.while_stmt.condition);
             emit_jump_if_zero(cg, end);
             emit_jump(cg, start);
             emit_label(cg, end);
@@ -3026,7 +3509,7 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
             if (init && init->type != AST_STRUCT) gen_expr(cg, init);
             emit_label(cg, start);
             if (node->data.for_stmt.condition) {
-                gen_value(cg, node->data.for_stmt.condition);
+                gen_condition(cg, node->data.for_stmt.condition);
                 emit_jump_if_zero(cg, end);
             }
             if (enter_loop(cg, node, end, next)) {
@@ -3079,24 +3562,20 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
 static void save_argument_registers(CodeGenerator *cg) {
     HostState *hs = cg->host;
     if (IS_ARM(cg) && IS_MACOS(cg)) return;     // they are all on the stack there
-    // First the integer registers, then the 16-byte vector ones. kcc never reads
-    // those, but it can hand the list on to vprintf. Code without an operating
-    // system may not be allowed to touch them.
-    bool vectors = cg->target.platform != KCC_PLATFORM_NONE;
+    // First the integer registers, then the 16-byte vector ones
     int registers = IS_ARM(cg) ? 8 : 6;
     CType area = {TYPE_LONG, 0, registers + 16, NULL, false};
     hs->saved_registers = add_local(cg, "", area, 16)->offset;
     if (IS_ARM(cg)) {
         emit_local_address_in(cg, hs->saved_registers, 9, "");
         for (int i = 0; i < 8; i += 2) codegen_emit(cg, "    stp x%d, x%d, [x9, #%d]", i, i + 1, i * 8);
-        for (int i = 0; vectors && i < 8; i += 2) {
+        for (int i = 0; i < 8; i += 2) {
             codegen_emit(cg, "    stp q%d, q%d, [x9, #%d]", i, i + 1, 64 + i * 16);
         }
         return;
     }
     static const char *names[] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
     for (int i = 0; i < 6; i++) codegen_emit(cg, "    movq %s, -%d(%%rbp)", names[i], hs->saved_registers - i * 8);
-    if (!vectors) return;
     int none = new_label(cg);       // al says whether the caller used any
     codegen_emit(cg, "    testb %%al, %%al");
     codegen_emit(cg, "    je %s%d", label_prefix(cg), none);
@@ -3105,7 +3584,6 @@ static void save_argument_registers(CodeGenerator *cg) {
 }
 
 static void gen_function(CodeGenerator *cg, ASTNode *node) {
-    static const char *x86_regs[] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
     HostState *hs = cg->host;
     const char *name = node->data.function_decl.name;
     int params = node->data.function_decl.parameter_count;
@@ -3166,8 +3644,10 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
     }
     ArgPlace places[MAX_CALL_ARGS];
     int offsets[MAX_CALL_ARGS], slots[MAX_CALL_ARGS];
-    hs->named_registers = in_memory && !IS_ARM(cg);
-    hs->named_stack = place_arguments(cg, node, types, params, params, &hs->named_registers, places);
+    ArgRegisters used = {in_memory && !IS_ARM(cg), 0};
+    hs->named_stack = place_arguments(cg, node, types, params, params, &used, places);
+    hs->named_registers = used.integers;
+    hs->named_vectors = used.vectors;
 
     // First save every register, as copying a struct needs some of them.
     for (int i = 0; i < params; i++) {
@@ -3175,34 +3655,17 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
         CType type = types[i];
         offsets[i] = add_local(cg, param ? param : "", type, 0)->offset;
         slots[i] = offsets[i];
-        if (places[i].reg < 0) continue;
-        if (places[i].by_address) {
-            type = address;
-            slots[i] = add_local(cg, "", address, 8)->offset;
-        }
-        int units = is_record(type) ? (scalar_size(type) + 7) / 8 : 1;
-        int size = is_record(type) ? 8 : scalar_size(type);
-        for (int unit = 0; unit < units; unit++) {
-            int reg = places[i].reg + unit, offset = slots[i] - unit * 8;
-            if (IS_ARM(cg)) {
-                emit_local_address_in(cg, offset, 9, "");
-                codegen_emit(cg, "    %s %s%d, [x9]", size == 1 ? "strb" : size == 2 ? "strh" : "str",
-                             size == 8 ? "x" : "w", reg);
-            } else {
-                static const char *regs32[] = {"%edi", "%esi", "%edx", "%ecx", "%r8d", "%r9d"};
-                static const char *regs16[] = {"%di", "%si", "%dx", "%cx", "%r8w", "%r9w"};
-                static const char *regs8[] = {"%dil", "%sil", "%dl", "%cl", "%r8b", "%r9b"};
-                codegen_emit(cg, "    %s %s, -%d(%%rbp)",
-                             size == 1 ? "movb" : size == 2 ? "movw" : size == 4 ? "movl" : "movq",
-                             size == 1 ? regs8[reg] : size == 2 ? regs16[reg] :
-                             size == 4 ? regs32[reg] : x86_regs[reg], offset);
-            }
+        if (places[i].count < 0) continue;
+        if (places[i].by_address) slots[i] = add_local(cg, "", address, 8)->offset;
+        if (IS_ARM(cg)) emit_local_address_in(cg, slots[i], 9, "");
+        for (int j = 0; j < places[i].count; j++) {
+            emit_piece(cg, places[i].pieces[j], false, false, "x9", "%rbp", IS_ARM(cg) ? 0 : -slots[i]);
         }
     }
     for (int i = 0; i < params; i++) {
         CType type = types[i];
-        if (places[i].reg >= 0 && !places[i].by_address) continue;
-        if (places[i].reg >= 0) {
+        if (places[i].count >= 0 && !places[i].by_address) continue;
+        if (places[i].count >= 0) {
             emit_local_address(cg, slots[i]);
         } else {
             // The caller's stack arguments start above the saved fp and return address.
@@ -3262,6 +3725,7 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
 
     emit_const(cg, 0);      // falling off the end of main returns 0
     emit_label(cg, hs->return_label);
+    if (is_floating(hs->return_type)) emit_move_bits(cg, false, hs->return_type.base, true);
     if (IS_ARM(cg)) {
         codegen_emit(cg, "    mov sp, x29");
         codegen_emit(cg, "    ldp x29, x30, [sp], #16");
@@ -3358,7 +3822,7 @@ static void emit_global_value(CodeGenerator *cg, ASTNode *node, CType type, ASTN
     HostState *hs = cg->host;
     bool char_unsigned = codegen_char_is_unsigned(cg->target);
     long value;
-    DataType value_type;
+    Constant constant;
     const char *symbol;
     CType pointer;
     ASTNode *number = init;
@@ -3371,10 +3835,18 @@ static void emit_global_value(CodeGenerator *cg, ASTNode *node, CType type, ASTN
         hs->strings[hs->string_count] = strdup(init->data.string.value);
         codegen_emit(cg, "    .quad %sstr%d", label_prefix(cg), hs->string_count++);
     } else if (is_supported(type) && !is_record(type) &&
-               const_value(cg, char_unsigned, number, &value, &value_type) &&
-               (!type.ptr || value == 0 || number != init)) {
+               const_number(cg, char_unsigned, number, &constant) &&
+               (type.ptr ? !is_floating_base(constant.type) && (constant.value == 0 || number != init) :
+                           convert_constant(char_unsigned, &constant, type.base))) {
         static const char *directives[] = {".byte", ".short", ".long", ".quad"};
-        if (!type.ptr) value = convert_const(char_unsigned, value, type.base);
+        value = constant.value;
+        if (is_floating(type)) {
+            uint32_t half;
+            float small = (float)constant.number;
+            memcpy(&half, &small, sizeof(half));
+            memcpy(&value, &constant.number, sizeof(value));
+            if (type.base == TYPE_FLOAT) value = half;
+        }
         codegen_emit(cg, "    %s %ld", directives[size_shift(scalar_size(type))], value);
     } else if (type.ptr && const_address(cg, init, &symbol, &value, &pointer)) {
         codegen_emit(cg, "    .quad %s%s + %ld", sym_prefix(cg), symbol, value);

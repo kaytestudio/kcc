@@ -32,6 +32,8 @@ static const struct {
     {"union", TOKEN_UNION},
     {"enum", TOKEN_ENUM},
     {"long", TOKEN_LONG},
+    {"float", TOKEN_FLOAT},
+    {"double", TOKEN_DOUBLE},
     {"short", TOKEN_SHORT},
     {"signed", TOKEN_SIGNED},
     {"unsigned", TOKEN_UNSIGNED},
@@ -153,18 +155,19 @@ static Token read_number(Lexer *lexer) {
     token.line = lexer->line;
     token.column = lexer->column;
     
-    char buffer[64];
-    int i = 0;
-    
     // Letters are kept so that 0x1F works and 12abc is reported by the parser
-    while (isalnum(current_char(lexer)) && i < 63) {
-        buffer[i++] = current_char(lexer);
+    size_t start = lexer->pos;
+    bool hex = current_char(lexer) == '0' && tolower((unsigned char)peek_char(lexer)) == 'x';
+    while (isalnum((unsigned char)current_char(lexer)) ||
+           (current_char(lexer) == '.' && peek_char(lexer) != '.')) {
+        char c = (char)tolower((unsigned char)current_char(lexer));
         advance(lexer);
+        // The sign in 1e-5 and 0x1p-5 belongs to the number
+        if (c == (hex ? 'p' : 'e') && (current_char(lexer) == '+' || current_char(lexer) == '-')) advance(lexer);
     }
-    buffer[i] = '\0';
     
-    token.value = strdup(buffer);
-    token.literal.int_value = atoi(buffer);
+    token.value = strndup(lexer->input + start, lexer->pos - start);
+    token.literal.int_value = atoi(token.value);
     
     return token;
 }
@@ -391,7 +394,7 @@ static Token lexer_read_token(Lexer *lexer) {
             return read_identifier(lexer);
         }
         
-        if (isdigit(c)) {
+        if (isdigit(c) || (c == '.' && isdigit((unsigned char)peek_char(lexer)))) {
             return read_number(lexer);
         }
         

@@ -348,13 +348,15 @@ static void expand_into(Preprocessor *pp, Text *out, const char *in, const Macro
             text_append(out, start, (size_t)(in - start));
             continue;
         }
-        if (!isalnum((unsigned char)*in) && *in != '_') {
+        bool is_number = isdigit((unsigned char)*in) || (*in == '.' && isdigit((unsigned char)in[1]));
+        if (!isalnum((unsigned char)*in) && *in != '_' && !is_number) {
             text_append(out, in++, 1);
             continue;
         }
 
-        bool is_name = !isdigit((unsigned char)*in);
-        while (isalnum((unsigned char)*in) || *in == '_') in++;
+        // In 1.e5f, neither e5f nor f is a name
+        bool is_name = !is_number;
+        while (isalnum((unsigned char)*in) || *in == '_' || (is_number && *in == '.')) in++;
         size_t length = (size_t)(in - start);
 
         char name[256];
