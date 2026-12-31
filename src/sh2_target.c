@@ -14,6 +14,8 @@
 // Instructions
 // ---------------------------------------------------------------------------
 
+#define HELPER_PREFIX "___kcc_"
+
 static void emit_line(CodeGenerator *cg, const char *text) { codegen_emit(cg, "    %s", text); }
 
 static void emit_label(CodeGenerator *cg, int label) { codegen_emit(cg, ".L%d:", label); }
@@ -149,38 +151,43 @@ void sh2_clear(CodeGenerator *cg, long words) {
     codegen_emit(cg, "\001if 0 %d", loop);
 }
 
-/** Shifts r0 by 0 to 31 bits. There are only instructions for 1, 2, 8 and 16. */
-void sh2_shift(CodeGenerator *cg, TokenType op, int count, bool is_unsigned) {
+/** Shifts a register by 0 to 31 bits. There are only instructions for 1, 2, 8 and 16. */
+static void shift_register(CodeGenerator *cg, int reg, TokenType op, int count, bool is_unsigned) {
     if (op == TOKEN_LEFT_SHIFT || is_unsigned) {
         static const int steps[] = {16, 8, 2, 1};
         for (int i = 0; i < 4; i++) {
             for (; count >= steps[i]; count -= steps[i]) {
-                codegen_emit(cg, steps[i] == 1 ? "    shl%c r0" : "    shl%c%d r0",
-                             op == TOKEN_LEFT_SHIFT ? 'l' : 'r', steps[i]);
+                char number[4] = "";
+                if (steps[i] > 1) snprintf(number, sizeof(number), "%d", steps[i]);
+                codegen_emit(cg, "    shl%c%s r%d", op == TOKEN_LEFT_SHIFT ? 'l' : 'r', number, reg);
             }
         }
         return;
     }
     if (count == 31) {      // only the sign is left
-        emit_line(cg, "shll r0");
-        emit_line(cg, "subc r0,r0");
+        codegen_emit(cg, "    shll r%d", reg);
+        codegen_emit(cg, "    subc r%d,r%d", reg, reg);
         return;
     }
     if (count >= 16) {
-        emit_line(cg, "shlr16 r0");
-        emit_line(cg, "exts.w r0,r0");
+        codegen_emit(cg, "    shlr16 r%d", reg);
+        codegen_emit(cg, "    exts.w r%d,r%d", reg, reg);
         count -= 16;
     }
     if (count <= 5) {
-        while (count--) emit_line(cg, "shar r0");
+        while (count--) codegen_emit(cg, "    shar r%d", reg);
         return;
     }
     int loop = cg->label_counter++;
     sh2_const(cg, 3, count);
     emit_label(cg, loop);
-    emit_line(cg, "shar r0");
+    codegen_emit(cg, "    shar r%d", reg);
     emit_line(cg, "dt r3");
     codegen_emit(cg, "\001if 0 %d", loop);
+}
+
+void sh2_shift(CodeGenerator *cg, TokenType op, int count, bool is_unsigned) {
+    shift_register(cg, 0, op, count, is_unsigned);
 }
 
 /** Multiplies a register by a size. Uses r3. */
@@ -210,6 +217,13 @@ void sh2_divide_exactly(CodeGenerator *cg, int size) {
     emit_line(cg, "sts macl,r0");
 }
 
+static void call_division(CodeGenerator *cg, TokenType op, bool is_unsigned, bool wide) {
+    char name[32];
+    snprintf(name, sizeof(name), "%c%s%s", is_unsigned ? 'u' : 's', op == TOKEN_DIVIDE ? "div" : "mod", wide ? "64" : "32");
+    sh2_symbol(cg, 3, HELPER_PREFIX, name);
+    codegen_emit(cg, "\001call");
+}
+
 bool sh2_operator(CodeGenerator *cg, TokenType op, bool is_unsigned) {
     const char *compare = NULL;
     switch (op) {
@@ -222,6 +236,8 @@ bool sh2_operator(CodeGenerator *cg, TokenType op, bool is_unsigned) {
             emit_line(cg, "mul.l r1,r0");
             emit_line(cg, "sts macl,r0");
             return true;
+        case TOKEN_DIVIDE:
+        case TOKEN_MODULO:      call_division(cg, op, is_unsigned, false); return true;
         case TOKEN_AMPERSAND:   emit_line(cg, "and r1,r0"); return true;
         case TOKEN_PIPE:        emit_line(cg, "or r1,r0"); return true;
         case TOKEN_BITWISE_XOR: emit_line(cg, "xor r1,r0"); return true;
@@ -254,6 +270,266 @@ bool sh2_operator(CodeGenerator *cg, TokenType op, bool is_unsigned) {
     emit_line(cg, "movt r0");
     if (op == TOKEN_NOT_EQUAL) emit_line(cg, "xor #1,r0");
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// 64-bit numbers
+// ---------------------------------------------------------------------------
+
+void sh2_wide_const(CodeGenerator *cg, long value) {
+    sh2_const(cg, 0, value >> 32);
+    sh2_const(cg, 1, value);
+}
+
+void sh2_wide_push(CodeGenerator *cg) {
+    emit_line(cg, "mov.l r1,@-r15");
+    emit_line(cg, "mov.l r0,@-r15");
+}
+
+void sh2_wide_load(CodeGenerator *cg, bool unaligned) {
+    if (!unaligned) {
+        emit_line(cg, "mov.l @(4,r0),r1");
+        emit_line(cg, "mov.l @r0,r0");
+        return;
+    }
+    emit_line(cg, "mov r0,r2");
+    emit_line(cg, "add #4,r0");
+    sh2_load(cg, 4, false, true);
+    emit_line(cg, "mov r0,r1");
+    emit_line(cg, "mov r2,r0");
+    sh2_load(cg, 4, false, true);
+}
+
+void sh2_wide_store(CodeGenerator *cg, bool unaligned) {
+    if (!unaligned) {
+        emit_line(cg, "mov.l r0,@r2");
+        emit_line(cg, "mov.l r1,@(4,r2)");
+        return;
+    }
+    emit_line(cg, "add #8,r2");
+    for (int reg = 1; reg >= 0; reg--) {
+        codegen_emit(cg, "    mov r%d,r3", reg);
+        for (int i = 0; i < 4; i++) {
+            if (i) emit_line(cg, "shlr8 r3");
+            emit_line(cg, "mov.b r3,@-r2");
+        }
+    }
+}
+
+void sh2_extend(CodeGenerator *cg, int high, int low, bool zero) {
+    if (zero) {
+        sh2_const(cg, high, 0);
+        return;
+    }
+    codegen_emit(cg, "    mov r%d,r%d", low, high);
+    codegen_emit(cg, "    shll r%d", high);
+    codegen_emit(cg, "    subc r%d,r%d", high, high);
+}
+
+/** Shifts r0 and r1 by 0 to 63 bits. */
+void sh2_wide_shift(CodeGenerator *cg, TokenType op, int count, bool is_unsigned) {
+    bool left = op == TOKEN_LEFT_SHIFT;
+    if (!count) return;
+    if (count >= 32) {
+        // One half gets what was in the other
+        if (left) emit_line(cg, "mov r1,r0");
+        shift_register(cg, 0, op, count - 32, is_unsigned);
+        if (left) {
+            sh2_const(cg, 1, 0);
+        } else {
+            emit_line(cg, "mov r0,r1");
+            sh2_extend(cg, 0, 1, is_unsigned);
+        }
+        return;
+    }
+    // r2 gets the bits that go from one half to the other
+    emit_line(cg, left ? "mov r1,r2" : "mov r0,r2");
+    shift_register(cg, 2, left ? TOKEN_RIGHT_SHIFT : TOKEN_LEFT_SHIFT, 32 - count, true);
+    shift_register(cg, 0, op, count, is_unsigned);
+    shift_register(cg, 1, op, count, true);
+    emit_line(cg, left ? "or r2,r0" : "or r2,r1");
+}
+
+bool sh2_wide_operator(CodeGenerator *cg, TokenType op, bool is_unsigned) {
+    const char *low = NULL, *high = NULL;
+    switch (op) {
+        case TOKEN_PLUS:
+            emit_line(cg, "clrt");
+            emit_line(cg, "addc r5,r1");
+            emit_line(cg, "addc r4,r0");
+            return true;
+        case TOKEN_MINUS:
+            emit_line(cg, "clrt");
+            emit_line(cg, "subc r1,r5");
+            emit_line(cg, "subc r0,r4");
+            emit_line(cg, "mov r5,r1");
+            emit_line(cg, "mov r4,r0");
+            return true;
+        case TOKEN_MULTIPLY:
+            emit_line(cg, "mul.l r5,r0");
+            emit_line(cg, "sts macl,r0");
+            emit_line(cg, "mul.l r1,r4");
+            emit_line(cg, "sts macl,r4");
+            emit_line(cg, "add r4,r0");
+            emit_line(cg, "dmulu.l r1,r5");
+            emit_line(cg, "sts mach,r4");
+            emit_line(cg, "sts macl,r1");
+            emit_line(cg, "add r4,r0");
+            return true;
+        case TOKEN_DIVIDE:
+        case TOKEN_MODULO:
+            call_division(cg, op, is_unsigned, true);
+            return true;
+        case TOKEN_AMPERSAND:
+            emit_line(cg, "and r4,r0");
+            emit_line(cg, "and r5,r1");
+            return true;
+        case TOKEN_PIPE:
+            emit_line(cg, "or r4,r0");
+            emit_line(cg, "or r5,r1");
+            return true;
+        case TOKEN_BITWISE_XOR:
+            emit_line(cg, "xor r4,r0");
+            emit_line(cg, "xor r5,r1");
+            return true;
+
+        case TOKEN_LEFT_SHIFT:
+        case TOKEN_RIGHT_SHIFT: {       // by the int in r0
+            int loop = cg->label_counter++, done = cg->label_counter++;
+            emit_line(cg, "and #63,r0");
+            emit_line(cg, "tst r0,r0");
+            codegen_emit(cg, "\001if 1 %d", done);
+            emit_label(cg, loop);
+            if (op == TOKEN_LEFT_SHIFT) {
+                emit_line(cg, "shll r5");
+                emit_line(cg, "rotcl r4");
+            } else {
+                emit_line(cg, is_unsigned ? "shlr r4" : "shar r4");
+                emit_line(cg, "rotcr r5");
+            }
+            emit_line(cg, "dt r0");
+            codegen_emit(cg, "\001if 0 %d", loop);
+            emit_label(cg, done);
+            emit_line(cg, "mov r5,r1");
+            emit_line(cg, "mov r4,r0");
+            return true;
+        }
+
+        case TOKEN_EQUAL:
+        case TOKEN_NOT_EQUAL:
+            emit_line(cg, "xor r4,r0");
+            emit_line(cg, "xor r5,r1");
+            emit_line(cg, "or r1,r0");
+            emit_line(cg, "tst r0,r0");
+            emit_line(cg, "movt r0");
+            if (op == TOKEN_NOT_EQUAL) emit_line(cg, "xor #1,r0");
+            return true;
+        case TOKEN_LESS:          low = "cmp/hi r5,r1"; break;
+        case TOKEN_LESS_EQUAL:    low = "cmp/hs r5,r1"; break;
+        case TOKEN_GREATER:       low = "cmp/hi r1,r5"; break;
+        case TOKEN_GREATER_EQUAL: low = "cmp/hs r1,r5"; break;
+        default: return false;
+    }
+    // The low halves only count when the high ones are equal
+    if (op == TOKEN_LESS || op == TOKEN_LESS_EQUAL) high = is_unsigned ? "cmp/hi r4,r0" : "cmp/gt r4,r0";
+    else high = is_unsigned ? "cmp/hi r0,r4" : "cmp/gt r0,r4";
+    int done = cg->label_counter++;
+    emit_line(cg, low);
+    emit_line(cg, "movt r1");
+    emit_line(cg, "cmp/eq r0,r4");
+    codegen_emit(cg, "\001if 1 %d", done);
+    emit_line(cg, high);
+    emit_line(cg, "movt r1");
+    emit_label(cg, done);
+    emit_line(cg, "mov r1,r0");
+    return true;
+}
+
+void sh2_wide_case(CodeGenerator *cg, long low, long high, int label) {
+    // Counted from the lowest, one unsigned comparison covers both ends
+    uint64_t span = (uint64_t)high - (uint64_t)low;
+    emit_line(cg, "mov r0,r4");
+    emit_line(cg, "mov r1,r5");
+    sh2_const(cg, 3, low);
+    sh2_const(cg, 2, low >> 32);
+    emit_line(cg, "clrt");
+    emit_line(cg, "subc r3,r5");
+    emit_line(cg, "subc r2,r4");
+    sh2_const(cg, 3, (long)span);
+    sh2_const(cg, 2, (long)(span >> 32));
+    emit_line(cg, "clrt");
+    emit_line(cg, "subc r5,r3");
+    emit_line(cg, "subc r4,r2");
+    codegen_emit(cg, "\001if 0 %d", label);
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/** r1 by r0. The quotient or remainder is in r0; none uses more than r1 to r7. */
+static const char *const division32[] = {
+    "udiv32:", "mov #0,r2", "div0u", ".rept 32", "rotcl r1", "div1 r0,r2", ".endr", "rotcl r1", "rts", "mov r1,r0",
+
+    "umod32:", "sts.l pr,@-r15", "mov r1,r6", "bsr NAMEudiv32", "mov r0,r7",
+    "mul.l r7,r0", "sts macl,r0", "sub r0,r6", "lds.l @r15+,pr", "rts", "mov r6,r0",
+
+    "sdiv32:", "sts.l pr,@-r15", "mov r1,r6", "xor r0,r6",      // the sign of the result
+    "cmp/pz r1", "bt 1f", "neg r1,r1", "1:", "cmp/pz r0", "bt 2f", "neg r0,r0", "2:",
+    "bsr NAMEudiv32", "nop", "cmp/pz r6", "bt 3f", "neg r0,r0", "3:", "lds.l @r15+,pr", "rts", "nop",
+
+    "smod32:", "sts.l pr,@-r15", "mov r1,r4", "bsr NAMEsdiv32", "mov r0,r5",
+    "mul.l r5,r0", "sts macl,r0", "sub r0,r4", "lds.l @r15+,pr", "rts", "mov r4,r0", NULL};
+
+/** r4 and r5 by r0 and r1. The quotient or remainder is in r0 and r1; none uses more than r2 to r7. */
+static const char *const division64[] = {
+    // Leaves the quotient in r4 and r5 and the remainder in r6 and r7
+    "divide64:", "mov #0,r6", "mov #0,r7", "tst r4,r4", "bf 1f",
+    "mov r5,r4", "mov #0,r5", "bra 2f", "mov #32,r2",           // the first half would only be zeros
+    "1:", "mov #64,r2", "2:",
+    "shll r5", "rotcl r4", "rotcl r7", "rotcl r6",
+    "cmp/hi r0,r6", "bt 3f", "cmp/eq r0,r6", "bf 4f", "cmp/hs r1,r7", "bf 4f",
+    "3:", "clrt", "subc r1,r7", "subc r0,r6", "add #1,r5",
+    "4:", "dt r2", "bf 2b", "rts", "nop",
+
+    "udiv64:", "sts.l pr,@-r15", "bsr NAMEdivide64", "nop", "mov r5,r1", "lds.l @r15+,pr", "rts", "mov r4,r0",
+
+    "umod64:", "sts.l pr,@-r15", "bsr NAMEdivide64", "nop", "mov r7,r1", "lds.l @r15+,pr", "rts", "mov r6,r0",
+
+    "sdiv64:", "sts.l pr,@-r15", "mov r4,r3", "xor r0,r3",      // the sign of the result
+    "bsr .Labsolute", "nop", "bsr NAMEdivide64", "nop", "mov r5,r1", "bra .Lfinish", "mov r4,r0",
+
+    "smod64:", "sts.l pr,@-r15", "bsr .Labsolute", "mov r4,r3",   // the sign of the first number
+    "bsr NAMEdivide64", "nop", "mov r7,r1", "mov r6,r0",
+    ".Lfinish:", "cmp/pz r3", "bt 1f", "clrt", "negc r1,r1", "negc r0,r0", "1:", "lds.l @r15+,pr", "rts", "nop",
+
+    ".Labsolute:", "cmp/pz r4", "bt 1f", "clrt", "negc r5,r5", "negc r4,r4", "1:",
+    "cmp/pz r0", "bt 2f", "clrt", "negc r1,r1", "negc r0,r0", "2:", "rts", "nop", NULL};
+
+void sh2_write_helpers(CodeGenerator *cg, unsigned helpers) {
+    for (int wide = 0; wide < 2; wide++) {
+        if (!(helpers & (1u << wide))) continue;
+        // Every file that divides has these; as a group with a name they are only linked once
+        codegen_emit(cg, "");
+        codegen_emit(cg, ".section .text.kcc_division%d,\"axG\",%%progbits,%sdivision%d,comdat", wide ? 64 : 32, HELPER_PREFIX, wide ? 64 : 32);
+        codegen_emit(cg, ".p2align 2");
+        for (const char *const *line = wide ? division64 : division32; *line; line++) {
+            const char *text = *line, *name = strstr(text, "NAME");
+            size_t length = strlen(text);
+            bool is_label = text[length - 1] == ':';
+            if (is_label && (*text == '.' || isdigit((unsigned char)*text))) {
+                codegen_emit(cg, "%s", text);
+            } else if (is_label) {
+                codegen_emit(cg, ".globl %s%.*s", HELPER_PREFIX, (int)length - 1, text);
+                codegen_emit(cg, ".hidden %s%.*s", HELPER_PREFIX, (int)length - 1, text);
+                codegen_emit(cg, "%s%s", HELPER_PREFIX, text);
+            } else if (name) {
+                codegen_emit(cg, "    %.*s%s%s", (int)(name - text), text, HELPER_PREFIX, name + 4);
+            } else {
+                codegen_emit(cg, "    %s", text);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -590,7 +866,7 @@ static void write_item(FILE *out, const Item *item, int pool_label) {
     }
 }
 
-void sh2_lay_out(FILE *out, const char *code, size_t length, int *next_label) {
+unsigned sh2_lay_out(FILE *out, const char *code, size_t length, int *next_label) {
     char *text = malloc(length + 1);
     if (!text) error_fatal("Out of memory in code generator");
     memcpy(text, code, length);
@@ -638,8 +914,15 @@ void sh2_lay_out(FILE *out, const char *code, size_t length, int *next_label) {
         }
         if (over >= 0) fprintf(out, ".L%d:\n", over);
     }
+    unsigned helpers = 0;
+    for (int i = 0; i < pool.count; i++) {
+        const char *name = pool.entries[i].text;
+        if (pool.entries[i].kind != ADDRESS || strncmp(name, HELPER_PREFIX, strlen(HELPER_PREFIX)) != 0) continue;
+        helpers |= strstr(name, "64") ? 2 : 1;
+    }
     free(labels);
     free(pool.entries);
     free(list.items);
     free(text);
+    return helpers;
 }

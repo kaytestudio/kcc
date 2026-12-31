@@ -19,6 +19,8 @@ struct twelve asm_twelve(int a);
 struct bytes asm_bytes(int a);
 int asm_calls_c(int (*f)(int, struct twelve, struct one, ...));
 int asm_gets_twelve(struct twelve (*f)(int));
+long long asm_wide(int a, long long b, long long c);
+int asm_calls_wide(long long (*f)(int, long long, int, long long));
 
 // Uses the registers that belong to the caller
 static int takes(int a, struct twelve b, struct one c, ...) {
@@ -45,7 +47,10 @@ static struct three make_three(char a) { struct three b = {a, 6, 7}; return b; }
 static struct two make_two(short a) { struct two b = {a}; return b; }
 static struct one make_one(char a) { struct one b = {a}; return b; }
 
+static long long takes_wide(int a, long long b, int c, long long d) { return a + b * 16 + c * 256 + d * 4096; }
+
 int main(void) {
+    long long wide;
     struct twelve t = {0x10, 0x200, 0x3000};
     struct one one = {0x7f};
     struct three three = {1, 2, 3};
@@ -62,5 +67,8 @@ int main(void) {
     printf("%x\n", asm_gets_twelve(makes));
     printf("%d %d %d %d\n", make_bytes(1).a[0], make_three(5).c, make_two(-300).a, make_one(-9).a);
     printf("%d %d\n", asm_bytes(0x01020304).a[0], asm_bytes(0x01020304).a[3]);
+    wide = asm_wide(7, 0x500000001, 0x200000003);
+    printf("%x %x\n", (unsigned)(wide >> 32), (unsigned)wide);
+    printf("%x\n", asm_calls_wide(takes_wide));
     return 0;
 }

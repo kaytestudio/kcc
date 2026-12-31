@@ -11,8 +11,10 @@
 // Complete Preprocessor struct definition
 typedef struct Preprocessor {
     // Macro storage
-    Macro macros[MAX_MACROS];
-    int macro_count;
+    Macro *macros;
+    int macro_count, macro_capacity;
+    bool call_is_open;          // a macro's arguments go on after the text that was expanded
+    bool call_is_name;          // or may do so, as the text ends with its name
 
     // Conditional compilation stack
     ConditionalState cond_stack[32];
@@ -52,15 +54,13 @@ char *preprocessor_process_string(Preprocessor *pp, const char *source, const ch
 // Macro management
 bool preprocessor_define_macro(Preprocessor *pp, const char *name, const char *body);
 bool preprocessor_define_function_macro(Preprocessor *pp, const char *name,
-                                      const char *params[], int param_count, const char *body);
+                                      const char *params[], int param_count, bool is_variadic, const char *body);
 bool preprocessor_undefine_macro(Preprocessor *pp, const char *name);
 Macro *preprocessor_find_macro(Preprocessor *pp, const char *name);
 bool preprocessor_is_macro_defined(Preprocessor *pp, const char *name);
 
 // Macro expansion
 char *preprocessor_expand_macros(Preprocessor *pp, const char *line);
-char *preprocessor_expand_function_macro(Preprocessor *pp, Macro *macro,
-                                       const char *args[], int arg_count);
 
 // Directive processing
 bool preprocessor_process_directive(Preprocessor *pp, const char *line);

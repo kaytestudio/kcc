@@ -4,26 +4,7 @@
 #ifndef SATURN_SMPC_H
 #define SATURN_SMPC_H
 
-#include <stdint.h>
-#include <stdbool.h>
-
-// ============================================================================
-// SMPC Register Addresses
-// ============================================================================
-
-#define SMPC_BASE       0x20100000
-
-// Command registers
-#define SMPC_COMREG     (*(volatile uint8_t*)(SMPC_BASE + 0x1F))
-#define SMPC_SR         (*(volatile uint8_t*)(SMPC_BASE + 0x61))
-
-// Input registers (IREG0-IREG6)
-#ifndef SMPC_IREG
-#define SMPC_IREG(n)    (*(volatile uint8_t*)(SMPC_BASE + 0x01 + (n) * 2))
-#endif
-
-// Output registers (OREG0-OREG31)
-#define SMPC_OREG(n)    (*(volatile uint8_t*)(SMPC_BASE + 0x21 + (n) * 2))
+#include "saturn.h"
 
 // ============================================================================
 // SMPC Commands
@@ -51,6 +32,21 @@
 #define SMPC_SR_NPE     0x20  // NP data enable
 #define SMPC_SR_SF      0x01  // Status flag
 
+// Buttons, as smpc_read_pad gives them
+#define SMPC_PAD_RIGHT   0x8000
+#define SMPC_PAD_LEFT    0x4000
+#define SMPC_PAD_DOWN    0x2000
+#define SMPC_PAD_UP      0x1000
+#define SMPC_PAD_START   0x0800
+#define SMPC_PAD_A       0x0400
+#define SMPC_PAD_C       0x0200
+#define SMPC_PAD_B       0x0100
+#define SMPC_PAD_R       0x0080
+#define SMPC_PAD_X       0x0040
+#define SMPC_PAD_Y       0x0020
+#define SMPC_PAD_Z       0x0010
+#define SMPC_PAD_L       0x0008
+
 // ============================================================================
 // Function Prototypes
 // ============================================================================
@@ -77,19 +73,23 @@ void smpc_sound_off(void);
 void smpc_cd_on(void);
 void smpc_cd_off(void);
 
-// Peripheral input
+// Peripheral input. smpc_intback asks for the data (best after the screen was
+// drawn), smpc_get_peripheral_data waits for it and copies the output registers.
 void smpc_intback(void);
 void smpc_get_peripheral_data(uint8_t *data, int length);
 
+// Both of these for the control pad in the first port: the buttons that are pressed
+uint16_t smpc_read_pad(void);
+
 // RTC functions
 typedef struct {
-    uint8_t year;
+    uint16_t year;          // all four digits
     uint8_t month;
     uint8_t day;
     uint8_t hour;
     uint8_t minute;
     uint8_t second;
-    uint8_t day_of_week;
+    uint8_t day_of_week;    // 0 is Sunday
 } SmpcDateTime;
 
 void smpc_get_time(SmpcDateTime *dt);

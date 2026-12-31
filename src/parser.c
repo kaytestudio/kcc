@@ -152,6 +152,12 @@ static TypeSpec parser_va_list_type(Parser *parser) {
     return (TypeSpec){TYPE_STRUCT, 0, kind == 1 ? 1 : 0, record};
 }
 
+// The 64-bit type: long, or long long where long is smaller
+static DataType parser_wide_type(bool is_unsigned) {
+    if (pointer_size() == 8) return is_unsigned ? TYPE_UNSIGNED_LONG : TYPE_LONG;
+    return is_unsigned ? TYPE_UNSIGNED_LONG_LONG : TYPE_LONG_LONG;
+}
+
 static void parser_add_standard_types(Parser *parser) {
     static const struct { const char *name; DataType type; } types[] = {
         {"int8_t", TYPE_SIGNED_CHAR},    {"uint8_t", TYPE_UNSIGNED_CHAR},
@@ -159,17 +165,20 @@ static void parser_add_standard_types(Parser *parser) {
         {"int32_t", TYPE_INT},           {"uint32_t", TYPE_UNSIGNED_INT},
         {"intptr_t", TYPE_LONG},         {"uintptr_t", TYPE_UNSIGNED_LONG},
         {"ssize_t", TYPE_LONG},          {"size_t", TYPE_UNSIGNED_LONG},
-        {"ptrdiff_t", TYPE_LONG},
+        {"ptrdiff_t", TYPE_LONG},        {"bool", TYPE_BOOL},
     };
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
         parser_add_name(parser, types[i].name, (TypeSpec){types[i].type, 0, 0, NULL}, true);
     }
-    // There is no 64-bit type on a 32-bit CPU yet; using this one is an error
-    bool wide = pointer_size() == 8;
-    parser_add_name(parser, "int64_t", (TypeSpec){wide ? TYPE_LONG : TYPE_LONG_LONG, 0, 0, NULL}, true);
-    parser_add_name(parser, "uint64_t", (TypeSpec){wide ? TYPE_UNSIGNED_LONG : TYPE_LONG_LONG, 0, 0, NULL}, true);
+    parser_add_name(parser, "int64_t", (TypeSpec){parser_wide_type(false), 0, 0, NULL}, true);
+    parser_add_name(parser, "uint64_t", (TypeSpec){parser_wide_type(true), 0, 0, NULL}, true);
     parser_add_name(parser, "__builtin_va_list", parser_va_list_type(parser), true);
     parser_add_name(parser, "va_list", parser_va_list_type(parser), true);
+    for (int i = 0; i < 2; i++) {
+        parser_push_name(parser, i ? "true" : "false", (TypeSpec){TYPE_INT, 0, 0, NULL}, false);
+        parser->type_names[parser->type_name_count - 1].is_constant = true;
+        parser->type_names[parser->type_name_count - 1].value = i;
+    }
     parser->type_scope_start = parser->type_name_count;
 }
 
@@ -521,22 +530,18 @@ static TypeSpec parser_parse_enum(Parser *parser) {
             parser_advance(parser);
             parser_parse_constant(parser, &next, &next_type);
         }
-        // Only an unsigned long can hold a number past the top of long, kept here as negative
-        bool past_long = next < 0 && next_type == TYPE_UNSIGNED_LONG;
+        // Only an unsigned 64-bit type can hold a number past the top of the signed one, kept here as negative
+        bool past_long = next < 0 && next_type == parser_wide_type(true);
         if (next < 0 && !past_long) {
             if (next < lowest) lowest = next;
         } else if ((unsigned long)next > highest) {
             highest = (unsigned long)next;
         }
 
-        if (pointer_size() < 8 && next == INT_MAX + 1L) next_type = TYPE_UNSIGNED_INT;
-        if (pointer_size() < 8 && (next < INT_MIN || next > UINT_MAX)) {
-            error_syntax(parser->current_token.line, parser->current_token.column,
-                         "The value of '%s' is too large", name);
-        }
-        TypeSpec constant = {past_long ? TYPE_UNSIGNED_LONG : next >= INT_MIN && next <= INT_MAX ? TYPE_INT :
-                             next_type == TYPE_UNSIGNED_LONG ? next_type :
-                             next_type == TYPE_UNSIGNED_INT && next <= UINT_MAX ? next_type : TYPE_LONG, 0, 0, NULL};
+        TypeSpec constant = {past_long ? next_type : next >= INT_MIN && next <= INT_MAX ? TYPE_INT :
+                             next_type == parser_wide_type(true) ? next_type :
+                             (next_type == TYPE_UNSIGNED_INT || next_type == TYPE_UNSIGNED_LONG) &&
+                             next >= 0 && next <= UINT_MAX ? next_type : parser_wide_type(false), 0, 0, NULL};
         int count = parser->type_name_count;
         parser_add_name(parser, name, constant, false);
         if (parser->type_name_count > count) {
@@ -563,14 +568,14 @@ static TypeSpec parser_parse_enum(Parser *parser) {
 
     bool all_int = lowest >= INT_MIN && highest <= INT_MAX;
     if (lowest < 0) {
-        if (highest > (pointer_size() < 8 ? INT_MAX : LONG_MAX)) error_syntax(line, column, "No type can hold all the constants of this enum");
+        if (highest > LONG_MAX) error_syntax(line, column, "No type can hold all the constants of this enum");
         type.base = attributes.packed && lowest >= SCHAR_MIN && highest <= SCHAR_MAX ? TYPE_SIGNED_CHAR :
                     attributes.packed && lowest >= SHRT_MIN && highest <= SHRT_MAX ? TYPE_SHORT :
-                    all_int ? TYPE_INT : TYPE_LONG;
+                    all_int ? TYPE_INT : parser_wide_type(false);
     } else {
         type.base = attributes.packed && highest <= UCHAR_MAX ? TYPE_UNSIGNED_CHAR :
                     attributes.packed && highest <= USHRT_MAX ? TYPE_UNSIGNED_SHORT :
-                    highest <= UINT_MAX ? TYPE_UNSIGNED_INT : TYPE_UNSIGNED_LONG;
+                    highest <= UINT_MAX ? TYPE_UNSIGNED_INT : parser_wide_type(true);
     }
     if (attributes.align) error_syntax(line, column, "An alignment is not supported on an enum");
     // The constants are ints if they all fit; otherwise each has the enum's type
@@ -1037,7 +1042,7 @@ static DataType parser_parse_integer_type(Parser *parser) {
     }
     if (chars) return unsigneds ? TYPE_UNSIGNED_CHAR : signeds ? TYPE_SIGNED_CHAR : TYPE_CHAR;
     if (shorts) return unsigneds ? TYPE_UNSIGNED_SHORT : TYPE_SHORT;
-    if (longs == 2 && pointer_size() < 8) return TYPE_LONG_LONG;
+    if (longs == 2) return parser_wide_type(unsigneds);
     if (longs) return unsigneds ? TYPE_UNSIGNED_LONG : TYPE_LONG;
     return unsigneds ? TYPE_UNSIGNED_INT : TYPE_INT;
 }
@@ -1755,7 +1760,7 @@ static ASTNode *parser_parse_number(Parser *parser) {
     unsigned long value = strtoul(text, &end, 0);
     bool too_large = errno != 0;
     bool digits = end != text;
-    bool wide = false;      // a long long on a CPU without them
+    bool wide = false;      // LL, which only matters where long is smaller
     int us = 0, ls = 0;
     for (; *end && strchr("uUlL", *end); end++) {
         if (*end == 'u' || *end == 'U') {
@@ -1764,7 +1769,7 @@ static ASTNode *parser_parse_number(Parser *parser) {
             ls++;
             if (end[1] == *end) {          // LL, but not Ll
                 end++;
-                wide = pointer_size() < 8;
+                wide = true;
             }
         }
     }
@@ -1777,16 +1782,12 @@ static ASTNode *parser_parse_number(Parser *parser) {
     }
 
     bool may_be_unsigned = us || text[0] == '0';
-    // On a 32-bit CPU only a long long would hold it
-    if (pointer_size() < 8 && !too_large && (wide || value > UINT_MAX || (value > INT_MAX && !may_be_unsigned))) {
-        error_syntax(parser->current_token.line, parser->current_token.column,
-                     "Number '%s' needs a 64-bit type, which is not supported for this CPU yet", text);
-    }
     DataType type;
     if (!ls && !us && value <= INT_MAX) type = TYPE_INT;
     else if (!ls && may_be_unsigned && value <= UINT_MAX) type = TYPE_UNSIGNED_INT;
-    else if (!us && value <= (pointer_size() < 8 ? INT_MAX : LONG_MAX)) type = TYPE_LONG;
-    else type = TYPE_UNSIGNED_LONG;
+    else if (pointer_size() < 8 && ls && !wide && !us && value <= INT_MAX) type = TYPE_LONG;
+    else if (pointer_size() < 8 && ls && !wide && may_be_unsigned && value <= UINT_MAX) type = TYPE_UNSIGNED_LONG;
+    else type = parser_wide_type(us || value > LONG_MAX);
     return ast_create_number((long)value, type);
 }
 

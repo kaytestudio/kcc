@@ -39,7 +39,8 @@ set(OPENZINC_MOTIF_ARCHIVE "" CACHE FILEPATH "A copy of motif-2.3.8.tar.gz to us
 
 # Main file selection
 if(KCC_TARGET_SATURN)
-    set(KCC_MAIN_FILE "src/main_saturn.c" CACHE STRING "Main source file for Saturn")
+    # The normal compiler generates code for the Saturn too, with -arch sh2
+    set(KCC_MAIN_FILE "src/main.c" CACHE STRING "Main source file for Saturn")
 elseif(KCC_TARGET_DREAMCAST)
     set(KCC_MAIN_FILE "src/main_dreamcast.c" CACHE STRING "Main source file for Dreamcast")
 else()
@@ -254,47 +255,6 @@ set(SHARED_SOURCES
         src/builtins.c
 )
 
-# Saturn-specific source files (check which files exist)
-set(SATURN_SOURCES)
-
-# Check for each Saturn source file and add if it exists
-set(SATURN_SOURCE_CANDIDATES
-        src/sh2_codegen.c
-        src/sh2_optimizer.c
-        src/sh2_instruction_set.c
-        src/sh2_register_allocator.c
-        src/saturn_runtime.c
-        src/saturn_scsp.c
-        src/saturn_smpc.c
-)
-
-foreach(src_file ${SATURN_SOURCE_CANDIDATES})
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${src_file}")
-        list(APPEND SATURN_SOURCES ${src_file})
-    else()
-        message(STATUS "Saturn source file not found: ${src_file}")
-    endif()
-endforeach()
-
-# Saturn SDK sources
-set(SATURN_SDK_SOURCES
-        saturn_sdk/src/saturn_init.c
-        saturn_sdk/src/cd_block.c
-        saturn_sdk/src/vdp1.c
-        saturn_sdk/src/vdp2.c
-        saturn_sdk/src/smpc.c
-        saturn_sdk/src/scu.c
-        saturn_sdk/src/scsp.c
-)
-
-foreach(src_file ${SATURN_SDK_SOURCES})
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${src_file}")
-        list(APPEND SATURN_SOURCES ${src_file})
-    else()
-        message(STATUS "Saturn SDK source file not found: ${src_file}")
-    endif()
-endforeach()
-
 # Dreamcast-specific source files (check which files exist)
 set(DREAMCAST_SOURCES)
 
@@ -349,11 +309,6 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${KCC_MAIN_FILE}")
 endif()
 
 message(STATUS "Using main file: ${KCC_MAIN_FILE}")
-
-# Add Saturn sources if targeting Saturn
-if(KCC_TARGET_SATURN)
-    list(APPEND KCC_SOURCES ${SATURN_SOURCES})
-endif()
 
 # Add Dreamcast sources if targeting Dreamcast
 if(KCC_TARGET_DREAMCAST)
@@ -502,9 +457,6 @@ if(KCC_TARGET_SATURN)
         install(FILES saturn_sdk/saturn.ld DESTINATION lib/kcc)
     endif()
 
-    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/saturn_sdk/crt0.s)
-        install(FILES saturn_sdk/crt0.s DESTINATION lib/kcc)
-    endif()
 endif()
 
 # Install Dreamcast SDK headers if targeting Dreamcast
@@ -523,39 +475,36 @@ endif()
 # ========================================
 # Saturn SDK library target
 # ========================================
-if(KCC_TARGET_SATURN)
-    # Check which Saturn SDK files exist
-    set(SATURN_LIB_SOURCES)
-    set(SATURN_LIB_CANDIDATES
-            saturn_sdk/src/saturn_init.c
-            saturn_sdk/src/vdp1.c
-            saturn_sdk/src/vdp2.c
-            saturn_sdk/src/smpc.c
-            saturn_sdk/src/scu.c
-            saturn_sdk/src/scsp.c
-            saturn_sdk/src/cd_block.c
-    )
-
-    foreach(src_file ${SATURN_LIB_CANDIDATES})
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${src_file}")
-            list(APPEND SATURN_LIB_SOURCES ${src_file})
+# kcc itself compiles it, and the sh-elf tools make objects from the assembly
+if(UNIX AND NOT KCC_TARGET_DREAMCAST)
+    set(SH_ELF_TOOLS TRUE)
+    set(SH_ELF_PATH "" CACHE PATH "Folder with sh-elf-as, sh-elf-ar, sh-elf-ld and sh-elf-objcopy, if not in PATH")
+    foreach(tool as ar ld objcopy)
+        find_program(SH_ELF_${tool} sh-elf-${tool} HINTS ${SH_ELF_PATH} ${GCC_SH2_PREFIX}/bin)
+        if(NOT SH_ELF_${tool})
+            set(SH_ELF_TOOLS FALSE)
         endif()
     endforeach()
 
-    if(SATURN_LIB_SOURCES)
-        add_library(saturn_sdk STATIC ${SATURN_LIB_SOURCES})
-
-        target_include_directories(saturn_sdk PUBLIC
-                ${CMAKE_CURRENT_SOURCE_DIR}/saturn_sdk/include
-        )
-
-        set_target_properties(saturn_sdk PROPERTIES
-                COMPILE_FLAGS "-nostdlib -ffreestanding"
-        )
-
-        install(TARGETS saturn_sdk ARCHIVE DESTINATION lib/kcc)
-    else()
-        message(WARNING "No Saturn SDK source files found - skipping library build")
+    if(SH_ELF_TOOLS)
+        get_filename_component(SH_ELF_FOLDER ${SH_ELF_as} DIRECTORY)
+        file(GLOB SATURN_LIB_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/saturn_sdk/src/*.c)
+        file(GLOB SATURN_LIB_HEADERS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/include/saturn*.h)
+        set(SATURN_LIB_DIR ${CMAKE_BINARY_DIR}/saturn_sdk)
+        add_custom_command(OUTPUT ${SATURN_LIB_DIR}/libsaturn.a ${SATURN_LIB_DIR}/crt0.o
+                COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/saturn_sdk/build.sh -t ${SH_ELF_FOLDER} $<TARGET_FILE:kcc> ${SATURN_LIB_DIR}
+                DEPENDS kcc ${SATURN_LIB_SOURCES} ${SATURN_LIB_HEADERS} saturn_sdk/crt0.S saturn_sdk/build.sh
+                COMMENT "Building the Saturn SDK with kcc"
+                VERBATIM)
+        # Part of the normal build only when that is for the Saturn
+        if(KCC_TARGET_SATURN)
+            add_custom_target(saturn_sdk ALL DEPENDS ${SATURN_LIB_DIR}/libsaturn.a)
+            install(FILES ${SATURN_LIB_DIR}/libsaturn.a ${SATURN_LIB_DIR}/crt0.o DESTINATION lib/kcc)
+        else()
+            add_custom_target(saturn_sdk DEPENDS ${SATURN_LIB_DIR}/libsaturn.a)
+        endif()
+    elseif(KCC_TARGET_SATURN)
+        message(WARNING "sh-elf-as, sh-elf-ar, sh-elf-ld and sh-elf-objcopy were not found, so the Saturn SDK is not built. Set SH_ELF_PATH to their folder.")
     endif()
 endif()
 
@@ -787,15 +736,6 @@ set(TEST_SOURCES
         tests/test_main.c
 )
 
-# Saturn-specific tests
-if(KCC_TARGET_SATURN)
-    list(APPEND TEST_SOURCES
-            tests/test_sh2_codegen.c
-            tests/test_sh2_regalloc.c
-            tests/test_saturn_runtime.c
-    )
-endif()
-
 # Dreamcast-specific tests
 if(KCC_TARGET_DREAMCAST)
     list(APPEND TEST_SOURCES
@@ -817,10 +757,6 @@ endforeach()
 # Create test executable only if all test files exist
 if(TEST_SOURCES_EXIST)
     add_executable(kcc_tests ${SHARED_SOURCES} ${TEST_SOURCES})
-
-    if(KCC_TARGET_SATURN)
-        target_sources(kcc_tests PRIVATE ${SATURN_SOURCES})
-    endif()
 
     if(KCC_TARGET_DREAMCAST)
         target_sources(kcc_tests PRIVATE ${DREAMCAST_SOURCES})
@@ -845,6 +781,10 @@ if(TEST_SOURCES_EXIST)
     add_test(NAME KCC_Tests COMMAND kcc_tests)
 
     # Compile and run real programs for each CPU this machine can run
+    if(UNIX AND NOT KCC_TARGET_DREAMCAST)
+        add_test(NAME KCC_Saturn
+                COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_saturn.sh $<TARGET_FILE:kcc> ${SH_ELF_FOLDER})
+    endif()
     if(UNIX AND NOT KCC_TARGET_SATURN AND NOT KCC_TARGET_DREAMCAST)
         add_test(NAME KCC_Programs
                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_programs.sh $<TARGET_FILE:kcc>)

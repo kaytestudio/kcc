@@ -40,17 +40,34 @@ void sh2_narrow(CodeGenerator *cg, int size, bool zero);
 void sh2_copy(CodeGenerator *cg, int size, int piece);
 void sh2_clear(CodeGenerator *cg, long words);              // from the address in r0
 
-/** Applies an operator to r1 and r0. Returns false for one there is no code for. */
+/** Applies an operator to r1 and r0. Division calls a helper that uses r1 to r7. Returns false for one there is no code for. */
 bool sh2_operator(CodeGenerator *cg, TokenType op, bool is_unsigned);
 void sh2_shift(CodeGenerator *cg, TokenType op, int count, bool is_unsigned);   // r0 by a constant
 void sh2_multiply(CodeGenerator *cg, int reg, int size);
 void sh2_divide_exactly(CodeGenerator *cg, int size);       // when there is no remainder
 
+/*
+ * A 64-bit number is in r0 (its high half) and r1. The left operand is in r4
+ * and r5, and the address to store at in r2. In memory the high half is first.
+ */
+void sh2_wide_const(CodeGenerator *cg, long value);
+void sh2_wide_push(CodeGenerator *cg);
+void sh2_wide_load(CodeGenerator *cg, bool unaligned);
+void sh2_wide_store(CodeGenerator *cg, bool unaligned);
+void sh2_extend(CodeGenerator *cg, int high, int low, bool zero);       // makes the high half
+bool sh2_wide_operator(CodeGenerator *cg, TokenType op, bool is_unsigned);
+void sh2_wide_shift(CodeGenerator *cg, TokenType op, int count, bool is_unsigned);
+/** Goes to the label if r0 and r1 are from low to high. Uses r2 to r5. */
+void sh2_wide_case(CodeGenerator *cg, long low, long high, int label);
+
 /**
  * Writes a function's code with the notes turned into instructions. Branches
  * and constants only reach a short way on this CPU, so what each becomes
- * depends on how far apart things are.
+ * depends on how far apart things are. Returns which helpers it calls.
  */
-void sh2_lay_out(FILE *out, const char *code, size_t length, int *next_label);
+unsigned sh2_lay_out(FILE *out, const char *code, size_t length, int *next_label);
+
+/** Writes the helpers that a file needs. The linker keeps one copy of each. */
+void sh2_write_helpers(CodeGenerator *cg, unsigned helpers);
 
 #endif

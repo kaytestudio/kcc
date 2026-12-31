@@ -4,9 +4,9 @@
 #ifndef SATURN_VDP1_H
 #define SATURN_VDP1_H
 
-#include <stdint.h>
+#include "saturn.h"
 
-// VDP1 Registers
+// VDP1 Registers. Those before EDSR are write-only, the others read-only.
 #define VDP1_TVMR       (*(volatile uint16_t*)(VDP1_BASE + 0x000))
 #define VDP1_FBCR       (*(volatile uint16_t*)(VDP1_BASE + 0x002))
 #define VDP1_PTMR       (*(volatile uint16_t*)(VDP1_BASE + 0x004))
@@ -18,6 +18,9 @@
 #define VDP1_LOPR       (*(volatile uint16_t*)(VDP1_BASE + 0x012))
 #define VDP1_COPR       (*(volatile uint16_t*)(VDP1_BASE + 0x014))
 #define VDP1_MODR       (*(volatile uint16_t*)(VDP1_BASE + 0x016))
+
+// Ends the list of commands (in ctrl)
+#define VDP1_CTRL_END   0x8000
 
 // VDP1 Command Types
 typedef enum {
@@ -51,9 +54,12 @@ typedef struct {
     uint16_t reserved;
 } __attribute__((packed)) VDP1Command;
 
+/** Clears the video memory and leaves an empty list of commands, which is drawn every frame. */
 void vdp1_init(void);
+/** Draws the list now. */
 void vdp1_start(void);
 void vdp1_wait_draw_end(void);
+/** The list is at the start of the video memory. Its last command needs VDP1_CTRL_END. */
 VDP1Command* vdp1_get_command(int index);
 
 #endif // SATURN_VDP1_H

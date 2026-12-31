@@ -247,7 +247,8 @@ typedef enum {
     TYPE_BOOL,
     // New complex types
     TYPE_LONG,              // long int
-    TYPE_LONG_LONG,         // long long int
+    TYPE_LONG_LONG,         // long long int, on a CPU where long is smaller
+    TYPE_UNSIGNED_LONG_LONG,
     TYPE_UNSIGNED_INT,      // unsigned int
     TYPE_UNSIGNED_LONG,     // unsigned long
     TYPE_SHORT,             // short int
@@ -976,10 +977,7 @@ const char* objc_method_type_to_string(ObjCMethodType type);
 DataType token_to_data_type(TokenType type);
 
 // PreProcessor definitions
-#define MAX_MACRO_NAME 64
-#define MAX_MACRO_BODY 512
 #define MAX_MACRO_PARAMS 32
-#define MAX_MACROS 256
 #define MAX_INCLUDE_DEPTH 32
 #define MAX_LINE_LENGTH 1024
 
@@ -992,21 +990,15 @@ typedef enum {
 } MacroType;
 
 /**
- * @brief Macro parameter
- */
-typedef struct MacroParam {
-    char name[MAX_MACRO_NAME];
-} MacroParam;
-
-/**
  * @brief Macro definition
  */
 typedef struct Macro {
     char name[256];
-    char body[1024];
+    char *body;
     MacroType type;
-    MacroParam params[MAX_MACRO_PARAMS];
+    char *params[MAX_MACRO_PARAMS];
     int param_count;
+    bool is_variadic;           // the last parameter is __VA_ARGS__
     bool is_predefined;
     int line_defined;
     char *file_defined;

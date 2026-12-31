@@ -30,7 +30,7 @@ retro console targets, and experimental support for Objective-C.
 
 ### 🎮 Retro Console Targets
 
-- **Sega Saturn (SH-2)**: `kcc -arch sh2 -S` generates SH-2 assembly from C: integers up to 32 bits, pointers, structs, function calls and inline assembly. Division, 64-bit integers and floating point are not supported yet and are reported as errors. The Saturn SDK (`saturn_sdk/`) does not build with it yet, and the separate `main_saturn.c` program is a placeholder that compiles nothing.
+- **Sega Saturn (SH-2)**: `kcc -arch sh2 -S` generates SH-2 assembly from C: integers (64-bit ones too), pointers, structs, function calls and inline assembly. Floating point is not supported yet and is reported as an error. kcc builds the Saturn SDK (`saturn_sdk/`) and links programs with it (see below). There is no disc image yet, and the programs have only run on the model of a Saturn in `tests/saturn`, not on a real one.
 - **Sega Dreamcast (SH-4)**: Dedicated `main_dreamcast.c` entry point, SH-4 code generator, instruction set, optimizer, and register allocator (`src/sh4_*`), plus Dreamcast runtime/hardware support (AICA, GD-ROM, Maple, PowerVR, VMU) in `include/`. Ships a Dreamcast SDK (`dreamcast_sdk/`).
 - **Cross-compiler toolchains**: CMake can build GCC-based `sh-elf` cross-toolchains for SH-2 and SH-4 from source (see `toolchain/gcc-sh2/`, `toolchain/gcc-sh4/`, and `sh2_build.sh`).
 
@@ -134,9 +134,9 @@ for each CPU and compares the results with the system compiler's.
 - `typedef`; `size_t`, `uint8_t` and the other fixed-size types are always known
 - Casts, `sizeof`, constant expressions as array sizes, global variables, string and character literals
 - Inline assembly: `asm("..." : outputs : inputs : changes)` with the constraints `r`, `m`, `i`, digits and the x86-64 register letters, named operands, and `register` variables tied to a register
-- `#define` without parameters, `#if`/`#ifdef`/`#elif`/`#else`, `#include "file"`; system headers are skipped
+- `#define`, with and without parameters (`#`, `##` and `...` too), `#if`/`#ifdef`/`#elif`/`#else`, `#include "file"`; system headers are skipped
 
-Not yet supported, and reported as errors: bit-fields, `long double`, macros with parameters, and Objective-C.
+Not yet supported, and reported as errors: bit-fields, `long double`, and Objective-C.
 
 ### Windows with OpenZinc
 
@@ -160,10 +160,28 @@ sh-elf-as --isa=sh2 -big -o demo.o demo.s
 `tests/sh2` and runs them in QEMU. Without `sh-elf-as`, `sh-elf-ld`, `sh-elf-objcopy`
 and `qemu-system-sh4eb` it only compiles them.
 
+#### The Saturn SDK
+
+`saturn_sdk/` has the startup code, a linker script and functions for the video,
+sound, control pads, DMA, interrupts and CD of the Saturn; the headers are
+`include/saturn*.h`. This builds it with kcc, together with a program:
+
+```bash
+saturn_sdk/build.sh -t <folder with the sh-elf tools> bin/kcc out game game.c
+```
+
+`out/game.bin` is what the Saturn loads to 0x06004000, and `out/game.elf` has the
+same with symbols. `-t` can be left out when the tools are in `PATH`. With CMake,
+the target `saturn_sdk` builds the library alone.
+
+`tests/run_saturn.sh bin/kcc [folder with the sh-elf tools]` runs a program that
+uses all of the SDK on a small model of a Saturn.
+
 ### Building for Sega Saturn or Dreamcast
 
-Saturn (SH-2) and Dreamcast (SH-4) support are separate CMake targets, each with their
-own entry point and optional cross-toolchain build. From the `build` directory:
+Saturn (SH-2) and Dreamcast (SH-4) support are separate CMake targets, each with an
+optional cross-toolchain build. For the Saturn that is the normal `kcc` together with
+the SDK, which needs the `sh-elf` tools (`-DSH_ELF_PATH=<folder>` if not in `PATH`). From the `build` directory:
 
 ```bash
 # Configure for Sega Saturn (SH-2)
@@ -320,7 +338,7 @@ kcc/
 │   └── ...
 ├── src/
 │   ├── main.c             # Host (ARM64/x86-64) entry point
-│   ├── main_saturn.c      # Sega Saturn entry point
+│   ├── main_saturn.c      # Placeholder that is not built
 │   ├── main_dreamcast.c   # Sega Dreamcast entry point
 │   ├── ast.c
 │   ├── codegen.c
@@ -363,8 +381,10 @@ kcc/
 ### Retro Console Targets
 
 * [x] SH-2 code from C (`-arch sh2`), without the items below.
-* [ ] SH-2 division, 64-bit integers and floating point.
-* [ ] Build the Sega Saturn SDK with kcc, and a disc image.
+* [x] SH-2 division and 64-bit integers.
+* [ ] SH-2 floating point.
+* [x] Build the Sega Saturn SDK with kcc.
+* [ ] A disc image for the Sega Saturn.
 * [x] Sega Dreamcast (SH-4) code generator, runtime, and SDK integration.
 * [x] Optional in-tree `sh-elf` GCC cross-toolchain builds for SH-2/SH-4.
 * [ ] Dual SH-2 CPU (Saturn master/slave) codegen support.
@@ -396,7 +416,6 @@ kcc/
 * Objective-C support is **highly experimental**.
 * ARM64 code is always shortened (values kept in registers, no needless instructions), but variables stay in memory. x86-64 code is not optimized (SH-2 code only gets a few simple shortenings).
 * Limited standard library support.
-* Preprocessor lacks complex macro handling.
 * Inline assembly works on ARM64 and x86-64, but not every operand constraint is supported; the others are reported as errors.
 
 ---
