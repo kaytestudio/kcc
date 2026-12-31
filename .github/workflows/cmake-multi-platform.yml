@@ -37,10 +37,13 @@ jobs:
     - name: Configure CMake
       # Configure CMake in a 'build' subdirectory.
       # We set the C compiler from the matrix and hardcode the Build Type as Release.
+      # The SH-2 GCC toolchain takes long to build and kcc doesn't need it, so it is left out.
       run: >
         cmake -B ${{ steps.strings.outputs.build-output-dir }}
         -DCMAKE_C_COMPILER=${{ matrix.c_compiler }}
         -DCMAKE_BUILD_TYPE=Release
+        -DBUILD_GCC_SH2=OFF
+        -DINSTALL_GCC_SH2=OFF
         -S ${{ github.workspace }}
 
     - name: Build
@@ -57,7 +60,7 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: kcc-macos-arm64
-        path: ${{ steps.strings.outputs.build-output-dir }}/kcc
+        path: ${{ steps.strings.outputs.build-output-dir }}/bin/kcc
         
     # --- New Steps for Automatic Release ---
 
@@ -67,7 +70,7 @@ jobs:
       shell: bash
       run: |
         cd ${{ steps.strings.outputs.build-output-dir }}
-        zip kcc-macos-arm64.zip kcc
+        zip -j kcc-macos-arm64.zip bin/kcc
         echo "ASSET_PATH=${{ steps.strings.outputs.build-output-dir }}/kcc-macos-arm64.zip" >> "$GITHUB_ENV"
 
     - name: Delete existing 'latest' release and tag
