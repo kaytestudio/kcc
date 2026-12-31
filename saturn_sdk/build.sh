@@ -1,12 +1,29 @@
 #!/bin/bash
 # Builds the Saturn SDK with kcc: libsaturn.a and crt0.o, and with a program's
-# source files also the program, as <name>.elf and as <name>.bin for the CD.
+# source files also the program, as <name>.elf and as <name>.bin. With -i, -n, -f
+# or -s it makes a disc image of it too: <name>.iso, and <name>.cue about that.
 #
-# Usage: build.sh [-t folder with the sh-elf tools] <kcc> <output folder> [<name> <file.c>...]
+# Usage: build.sh [options] <kcc> <output folder> [<name> <file.c>...]
+#   -t <folder>  where the sh-elf tools are, if not in PATH
+#   -i           make a disc image
+#   -n <title>   the title of the disc
+#   -f <folder>  files to put on the disc
+#   -s <file>    take the security code from this file: IP.BIN or the image of a Saturn disc
 
 sdk=$(cd "$(dirname "$0")" && pwd)
-if [ "$1" = -t ]; then PATH="$2:$PATH"; shift 2; fi
-if [ $# -lt 2 ] || [ $# -eq 3 ]; then sed -n '2,6s/^# *//p' "$0"; exit 2; fi
+usage() { sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 2; }
+image=no
+disc_options=()
+while getopts t:in:f:s: option; do
+    case $option in
+        t) PATH="$OPTARG:$PATH" ;;
+        i) image=yes ;;
+        n | f | s) image=yes; disc_options+=("-$option" "$OPTARG") ;;
+        *) usage ;;
+    esac
+done
+shift $((OPTIND - 1))
+if [ $# -lt 2 ] || [ $# -eq 3 ] || { [ $image = yes ] && [ $# -lt 4 ]; }; then usage; fi
 kcc=$1 out=$2 name=$3
 shift $(($# < 3 ? $# : 3))
 for tool in as ar ld objcopy; do
@@ -43,4 +60,9 @@ for source in "$@"; do
 done
 sh-elf-ld -EB --no-warn-rwx-segments -T "$sdk/saturn.ld" -Map "$out/$name.map" -o "$out/$name.elf" \
     "$out/crt0.o" "${objects[@]}" "$out/libsaturn.a" || exit 1
-sh-elf-objcopy -O binary "$out/$name.elf" "$out/$name.bin"
+sh-elf-objcopy -O binary "$out/$name.elf" "$out/$name.bin" || exit 1
+[ $image = yes ] || exit 0
+
+# This tool runs here and not on the Saturn, so it needs the normal compiler
+"${CC:-cc}" -o "$out/disc" "$sdk/disc.c" || exit 1
+"$out/disc" ${disc_options[@]+"${disc_options[@]}"} "$out/$name.bin" "$out/$name"

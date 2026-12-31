@@ -496,6 +496,20 @@ if(UNIX AND NOT KCC_TARGET_DREAMCAST)
                 DEPENDS kcc ${SATURN_LIB_SOURCES} ${SATURN_LIB_HEADERS} saturn_sdk/crt0.S saturn_sdk/build.sh
                 COMMENT "Building the Saturn SDK with kcc"
                 VERBATIM)
+        # The sample program as a disc image. With SATURN_SECURITY a real Saturn's boot ROM can accept it.
+        set(SATURN_SECURITY "" CACHE FILEPATH "IP.BIN or the image of a Saturn disc, to take the security code from")
+        set(SATURN_DISC_OPTIONS -n "KCC demo" -f ${CMAKE_CURRENT_SOURCE_DIR}/saturn_sdk/demo/disc)
+        if(SATURN_SECURITY)
+            list(APPEND SATURN_DISC_OPTIONS -s ${SATURN_SECURITY})
+        endif()
+        add_custom_target(saturn_demo
+                COMMAND ${CMAKE_COMMAND} -E env CC=${CMAKE_C_COMPILER}
+                ${CMAKE_CURRENT_SOURCE_DIR}/saturn_sdk/build.sh -t ${SH_ELF_FOLDER} ${SATURN_DISC_OPTIONS}
+                $<TARGET_FILE:kcc> ${CMAKE_BINARY_DIR}/saturn_demo demo ${CMAKE_CURRENT_SOURCE_DIR}/saturn_sdk/demo/demo.c
+                DEPENDS kcc
+                COMMENT "Building the Saturn sample program and its disc image"
+                VERBATIM)
+
         # Part of the normal build only when that is for the Saturn
         if(KCC_TARGET_SATURN)
             add_custom_target(saturn_sdk ALL DEPENDS ${SATURN_LIB_DIR}/libsaturn.a)
@@ -815,79 +829,6 @@ else()
 endif()
 
 # ========================================
-# Saturn ROM creation targets
-# ========================================
-if(KCC_TARGET_SATURN)
-    find_program(OBJCOPY sh-elf-objcopy)
-    find_program(MKISOFS mkisofs)
-
-    # Check for built IPMaker or system IPMaker
-    set(IPMAKER_EXECUTABLE "")
-    if(TARGET IPMaker)
-        set(IPMAKER_EXECUTABLE $<TARGET_FILE:IPMaker>)
-        message(STATUS "Will use built IPMaker tool")
-    else()
-        find_program(IPMAKER_SYSTEM IPMaker)
-        if(IPMAKER_SYSTEM)
-            set(IPMAKER_EXECUTABLE ${IPMAKER_SYSTEM})
-            message(STATUS "Found system IPMaker: ${IPMAKER_SYSTEM}")
-        endif()
-    endif()
-
-    if(OBJCOPY)
-        message(STATUS "Found objcopy: ${OBJCOPY}")
-
-        add_custom_target(saturn_rom
-                COMMAND ${OBJCOPY} -O binary $<TARGET_FILE:kcc> kcc.bin
-                COMMAND ${CMAKE_COMMAND} -E echo "Created Saturn binary: kcc.bin"
-                DEPENDS kcc
-                COMMENT "Creating Saturn ROM binary"
-        )
-
-        # Add IP.BIN generation if IPMaker is available
-        if(IPMAKER_EXECUTABLE)
-            add_custom_target(saturn_ipbin
-                    COMMAND ${IPMAKER_EXECUTABLE} kcc.bin IP.BIN
-                    COMMAND ${CMAKE_COMMAND} -E echo "Generated IP.BIN for Saturn"
-                    DEPENDS saturn_rom
-                    COMMENT "Generating Saturn IP.BIN"
-            )
-        endif()
-
-        if(MKISOFS)
-            message(STATUS "Found mkisofs: ${MKISOFS}")
-
-            if(IPMAKER_EXECUTABLE)
-                add_custom_target(saturn_iso
-                        COMMAND ${CMAKE_COMMAND} -E make_directory cd
-                        COMMAND ${CMAKE_COMMAND} -E copy kcc.bin cd/
-                        COMMAND ${CMAKE_COMMAND} -E copy IP.BIN cd/
-                        COMMAND ${MKISOFS} -sysid "SEGA SATURN" -volid "KCC"
-                        -volset "KCC" -publisher "KCC PROJECT"
-                        -preparer "KCC" -appid "KCC"
-                        -generic-boot IP.BIN
-                        -full-iso9660-filenames -o kcc.iso cd/
-                        DEPENDS saturn_ipbin
-                        COMMENT "Creating Saturn ISO image"
-                )
-            else()
-                # Fallback without IP.BIN generation
-                add_custom_target(saturn_iso
-                        COMMAND ${CMAKE_COMMAND} -E make_directory cd
-                        COMMAND ${CMAKE_COMMAND} -E copy kcc.bin cd/
-                        COMMAND ${MKISOFS} -sysid "SEGA SATURN" -volid "KCC"
-                        -volset "KCC" -publisher "KCC PROJECT"
-                        -preparer "KCC" -appid "KCC"
-                        -full-iso9660-filenames -o kcc.iso cd/
-                        DEPENDS saturn_rom
-                        COMMENT "Creating Saturn ISO image (without IP.BIN)"
-                )
-            endif()
-        endif()
-    endif()
-endif()
-
-# ========================================
 # Dreamcast CDI creation targets
 # ========================================
 if(KCC_TARGET_DREAMCAST)
@@ -997,15 +938,7 @@ if(KCC_TARGET_SATURN)
     message(STATUS "Build targets:")
     message(STATUS "  kcc          - Compiler with Saturn support")
     message(STATUS "  saturn_sdk   - Saturn hardware library")
-    if(OBJCOPY)
-        message(STATUS "  saturn_rom   - Create ROM binary")
-    endif()
-    if(IPMAKER_EXECUTABLE)
-        message(STATUS "  saturn_ipbin - Generate IP.BIN")
-    endif()
-    if(MKISOFS)
-        message(STATUS "  saturn_iso   - Create bootable ISO")
-    endif()
+    message(STATUS "  saturn_demo  - Sample program as a disc image")
 endif()
 
 # Configuration summary for Dreamcast

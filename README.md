@@ -30,7 +30,7 @@ retro console targets, and experimental support for Objective-C.
 
 ### 🎮 Retro Console Targets
 
-- **Sega Saturn (SH-2)**: `kcc -arch sh2 -S` generates SH-2 assembly from C: integers (64-bit ones too), pointers, structs, function calls and inline assembly. Floating point is not supported yet and is reported as an error. kcc builds the Saturn SDK (`saturn_sdk/`) and links programs with it (see below). There is no disc image yet, and the programs have only run on the model of a Saturn in `tests/saturn`, not on a real one.
+- **Sega Saturn (SH-2)**: `kcc -arch sh2 -S` generates SH-2 assembly from C: integers (64-bit ones too), pointers, structs, function calls and inline assembly. Floating point is not supported yet and is reported as an error. kcc builds the Saturn SDK (`saturn_sdk/`) and links programs with it (see below). It also makes disc images. The programs have only run on the model of a Saturn in `tests/saturn`, not on a real one.
 - **Sega Dreamcast (SH-4)**: Dedicated `main_dreamcast.c` entry point, SH-4 code generator, instruction set, optimizer, and register allocator (`src/sh4_*`), plus Dreamcast runtime/hardware support (AICA, GD-ROM, Maple, PowerVR, VMU) in `include/`. Ships a Dreamcast SDK (`dreamcast_sdk/`).
 - **Cross-compiler toolchains**: CMake can build GCC-based `sh-elf` cross-toolchains for SH-2 and SH-4 from source (see `toolchain/gcc-sh2/`, `toolchain/gcc-sh4/`, and `sh2_build.sh`).
 
@@ -173,6 +173,21 @@ saturn_sdk/build.sh -t <folder with the sh-elf tools> bin/kcc out game game.c
 `out/game.bin` is what the Saturn loads to 0x06004000, and `out/game.elf` has the
 same with symbols. `-t` can be left out when the tools are in `PATH`. With CMake,
 the target `saturn_sdk` builds the library alone.
+
+With `-i` it also makes a disc image, `out/game.iso` and `out/game.cue`. `-n` gives
+the disc a title and `-f` a folder with files for it, whose names must be like
+`FILENAME.EXT`. `saturn_sdk/demo` is a sample that shows a text from its disc and
+moves a square with the control pad; `make saturn_demo` builds it, or:
+
+```bash
+saturn_sdk/build.sh -t <folder with the sh-elf tools> -n "KCC demo" -f saturn_sdk/demo/disc bin/kcc out demo saturn_sdk/demo/demo.c
+```
+
+The boot ROM of a Saturn only starts discs that have Sega's security code at their
+start. That is Sega's work and not part of kcc, so without it the image is only for
+emulators that run without a boot ROM. `-s` takes it from a file that you have:
+`IP.BIN`, or the image of a Saturn disc. A console also needs a way to accept
+copied discs.
 
 `tests/run_saturn.sh bin/kcc [folder with the sh-elf tools]` runs a program that
 uses all of the SDK on a small model of a Saturn.
@@ -384,7 +399,7 @@ kcc/
 * [x] SH-2 division and 64-bit integers.
 * [ ] SH-2 floating point.
 * [x] Build the Sega Saturn SDK with kcc.
-* [ ] A disc image for the Sega Saturn.
+* [x] A disc image for the Sega Saturn.
 * [x] Sega Dreamcast (SH-4) code generator, runtime, and SDK integration.
 * [x] Optional in-tree `sh-elf` GCC cross-toolchain builds for SH-2/SH-4.
 * [ ] Dual SH-2 CPU (Saturn master/slave) codegen support.

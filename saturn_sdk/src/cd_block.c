@@ -423,6 +423,9 @@ static void read_record(const uint8_t *record, CDFileInfo *info) {
     int length = record[32] > 31 ? 31 : record[32];
     memset(info, 0, sizeof(*info));
     for (int i = 0; i < length && record[33 + i] != ';'; i++) info->name[i] = record[33 + i];
+    // A name without an extension ends with the dot on some discs
+    length = strlen(info->name);
+    if (length > 1 && info->name[length - 1] == '.') info->name[length - 1] = 0;
     // The directory itself and the one it is in have the names 0 and 1
     if (record[32] == 1 && record[33] < 2) strcpy(info->name, record[33] ? ".." : ".");
     info->fad = read_long(record + 6) + CD_FAD_START;

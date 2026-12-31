@@ -38,6 +38,10 @@
 #define VDP2_CYC(n)     VDP2_REG(0x010 + (n) * 2)   // access patterns of the video memory, 0 to 7
 #define VDP2_MPN(n)     VDP2_REG(0x040 + (n) * 2)   // maps: MPABN0, MPCDN0, MPABN1...
 
+#define VDP2_BKTAU      VDP2_REG(0x0AC)     // where the back color is, in 2 bytes
+#define VDP2_BKTAL      VDP2_REG(0x0AE)
+#define VDP2_SPCTL      VDP2_REG(0x0E0)     // what the pixels of VDP1 mean
+
 // TVSTAT
 #define VDP2_STAT_PAL    0x0001
 #define VDP2_STAT_ODD    0x0002
@@ -79,6 +83,8 @@
 void vdp2_init(void);
 void vdp2_enable_bg(uint16_t bg_mask);
 void vdp2_disable_bg(uint16_t bg_mask);
+/** The color where nothing else is. It takes the last 2 bytes of the video memory. */
+void vdp2_set_back_color(uint16_t color);
 /** Scrolls NBG0 to NBG3. x and y are 16.16 numbers; NBG2 and NBG3 have no fraction. */
 void vdp2_set_scroll(int bg, int x, int y);
 
