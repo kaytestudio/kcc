@@ -185,6 +185,11 @@ ASTNode *ast_create_binary_expr(TokenType op, ASTNode *left, ASTNode *right) {
     node->data.binary_expr.operator = op;
     node->data.binary_expr.left = left;
     node->data.binary_expr.right = right;
+    ASTNode *first = left && left->line ? left : right;     // for error messages
+    if (first) {
+        node->line = first->line;
+        node->column = first->column;
+    }
 
     return node;
 }
@@ -1318,7 +1323,7 @@ void ast_add_statement_to_case(ASTNode *case_node, ASTNode *stmt) {
 /** The size of a type, or 0 when it is not complete or not supported. */
 long type_spec_size(TypeSpec type) {
     if (type.array < 0) return 0;
-    long size = type.depth ? 8 : type.record ? type.record->size : data_type_size(type.base);
+    long size = type.depth ? pointer_size() : type.record ? type.record->size : data_type_size(type.base);
     return type.array ? size * type.array : size;
 }
 
@@ -1326,6 +1331,7 @@ int type_spec_align(TypeSpec type) {
     if (!type.depth && type.record) return type.record->align;
     type.array = 0;
     long size = type_spec_size(type);
+    if (size > pointer_size()) return pointer_size();       // double, on a 32-bit CPU
     return size ? (int)size : 1;
 }
 

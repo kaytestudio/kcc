@@ -30,7 +30,7 @@ retro console targets, and experimental support for Objective-C.
 
 ### 🎮 Retro Console Targets
 
-- **Sega Saturn (SH-2)**: Dedicated `main_saturn.c` entry point, SH-2 code generator, instruction set, optimizer, and register allocator (`src/sh2_*`), plus Saturn runtime/hardware support (SCU, SCSP, SMPC, VDP1/VDP2, CD block) in `src/` and `include/`. Ships a Saturn SDK (`saturn_sdk/`) with startup code (`crt0.S`, `saturn_sr0.S`) and a linker script (`saturn.ld`).
+- **Sega Saturn (SH-2)**: `kcc -arch sh2 -S` generates SH-2 assembly from C: integers up to 32 bits, pointers, structs, function calls and inline assembly. Division, 64-bit integers and floating point are not supported yet and are reported as errors. The Saturn SDK (`saturn_sdk/`) does not build with it yet, and the separate `main_saturn.c` program is a placeholder that compiles nothing.
 - **Sega Dreamcast (SH-4)**: Dedicated `main_dreamcast.c` entry point, SH-4 code generator, instruction set, optimizer, and register allocator (`src/sh4_*`), plus Dreamcast runtime/hardware support (AICA, GD-ROM, Maple, PowerVR, VMU) in `include/`. Ships a Dreamcast SDK (`dreamcast_sdk/`).
 - **Cross-compiler toolchains**: CMake can build GCC-based `sh-elf` cross-toolchains for SH-2 and SH-4 from source (see `toolchain/gcc-sh2/`, `toolchain/gcc-sh4/`, and `sh2_build.sh`).
 
@@ -146,6 +146,19 @@ With `-DBUILD_OPENZINC=ON` the build also downloads OpenZinc and builds it in `~
 ./bin/kcc -I ~/.kcc/openzinc/include -L ~/.kcc/openzinc/lib -lopenzinc -lncurses -lc++ -o demo ../examples/openzinc_demo.c
 ./demo
 ```
+
+### Generating code for the SH-2
+
+The normal `kcc` also generates code for the Sega Saturn's CPU, as assembly for `sh-elf-as`:
+
+```bash
+./bin/kcc -arch sh2 -S -o demo demo.c      # writes demo.s
+sh-elf-as --isa=sh2 -big -o demo.o demo.s
+```
+
+`tests/run_sh2.sh bin/kcc [folder with the sh-elf tools]` compiles the programs in
+`tests/sh2` and runs them in QEMU. Without `sh-elf-as`, `sh-elf-ld`, `sh-elf-objcopy`
+and `qemu-system-sh4eb` it only compiles them.
 
 ### Building for Sega Saturn or Dreamcast
 
@@ -349,7 +362,9 @@ kcc/
 
 ### Retro Console Targets
 
-* [x] Sega Saturn (SH-2) code generator, runtime, and SDK integration.
+* [x] SH-2 code from C (`-arch sh2`), without the items below.
+* [ ] SH-2 division, 64-bit integers and floating point.
+* [ ] Build the Sega Saturn SDK with kcc, and a disc image.
 * [x] Sega Dreamcast (SH-4) code generator, runtime, and SDK integration.
 * [x] Optional in-tree `sh-elf` GCC cross-toolchain builds for SH-2/SH-4.
 * [ ] Dual SH-2 CPU (Saturn master/slave) codegen support.
@@ -379,7 +394,7 @@ kcc/
 ## Known Limitations
 
 * Objective-C support is **highly experimental**.
-* ARM64 code is always shortened (values kept in registers, no needless instructions), but variables stay in memory. x86-64 code is not optimized (SH-2/SH-4 have dedicated optimizer passes).
+* ARM64 code is always shortened (values kept in registers, no needless instructions), but variables stay in memory. x86-64 code is not optimized (SH-2 code only gets a few simple shortenings).
 * Limited standard library support.
 * Preprocessor lacks complex macro handling.
 * Inline assembly works on ARM64 and x86-64, but not every operand constraint is supported; the others are reported as errors.
@@ -393,7 +408,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. In short:
 1. **Lexer**: Add token types in `include/lexer.h`, logic in `src/lexer.c`.
 2. **Parser**: Add grammar rules in `src/parser.c`.
 3. **AST**: Extend `include/ast.h` and `src/ast.c`.
-4. **Code Generator**: Add ARM64/x86-64 support in `src/host_codegen.c`, or SH-2/SH-4 support in `src/sh2_codegen.c` / `src/sh4_codegen.c`.
+4. **Code Generator**: Add ARM64, x86-64 and SH-2 support in `src/host_codegen.c` (SH-2 instructions are in `src/sh2_target.c`), or SH-4 support in `src/sh4_codegen.c`.
 5. **Tests**: Write unit tests in `tests/`.
 
 Please also review the [Code of Conduct](CODE_OF_CONDUCT.md).

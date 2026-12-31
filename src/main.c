@@ -14,8 +14,9 @@ void print_usage(const char *program_name) {
     printf("Usage: %s [options] <input_file>\n\n", program_name);
     printf("Options:\n");
     printf("  -o <file>     Specify output file\n");
-    printf("  -arch <cpu>   Generate code for arm64 or x86_64 (default: this machine)\n");
-    printf("  --target=<t>  arm64-macos, x86_64-macos, arm64-linux or x86_64-linux\n");
+    printf("  -arch <cpu>   Generate code for arm64, x86_64 or sh2 (default: this machine)\n");
+    printf("                sh2, for the Sega Saturn, is not complete yet; use with -S\n");
+    printf("  --target=<t>  arm64-macos, x86_64-macos, arm64-linux, x86_64-linux or sh2\n");
     printf("  --bare-metal  Generate ELF assembly for no operating system; use with -S\n");
     printf("  -I <dir>      Search a directory for include files\n");
     printf("  -L <dir>      Search a directory for libraries\n");
@@ -44,7 +45,7 @@ void print_version(void) {
 }
 
 static const char *arch_name(KccTarget target) {
-    return target.arch == KCC_ARCH_ARM64 ? "arm64" : "x86_64";
+    return target.arch == KCC_ARCH_ARM64 ? "arm64" : target.arch == KCC_ARCH_SH2 ? "sh2" : "x86_64";
 }
 
 static bool parse_arch(const char *name, KccArch *arch) {
@@ -52,8 +53,10 @@ static bool parse_arch(const char *name, KccArch *arch) {
         *arch = KCC_ARCH_ARM64;
     } else if (strcmp(name, "x86_64") == 0 || strcmp(name, "amd64") == 0 || strcmp(name, "intel") == 0) {
         *arch = KCC_ARCH_X86_64;
+    } else if (strcmp(name, "sh2") == 0) {
+        *arch = KCC_ARCH_SH2;
     } else {
-        fprintf(stderr, "Error: Unknown architecture '%s' (use arm64 or x86_64)\n", name);
+        fprintf(stderr, "Error: Unknown architecture '%s' (use arm64, x86_64 or sh2)\n", name);
         return false;
     }
     return true;
@@ -70,6 +73,10 @@ static bool parse_target(const char *text, KccTarget *target) {
     if (!parse_arch(arch, &target->arch)) return false;
 
     if (!dash) return true;
+    if (target->arch == KCC_ARCH_SH2) {
+        fprintf(stderr, "Error: sh2 has no operating system; use only --target=sh2\n");
+        return false;
+    }
     if (strcmp(dash + 1, "macos") == 0) {
         target->platform = KCC_PLATFORM_MACOS;
     } else if (strcmp(dash + 1, "linux") == 0) {
@@ -167,6 +174,7 @@ int compile_file(const char *input_file, const char *output_file, CompilerOption
     char *asm_file = NULL;
 
     error_reset();
+    data_model_set(opts->target);
 
     if (opts->no_preprocess) {
         source = read_file(input_file);
@@ -192,7 +200,7 @@ int compile_file(const char *input_file, const char *output_file, CompilerOption
     lexer = lexer_create(source, input_file);
     if (lexer) {
         lexer->char_unsigned = codegen_char_is_unsigned(opts->target);
-        lexer->va_list_kind = opts->target.arch != KCC_ARCH_ARM64 ? 1 :
+        lexer->va_list_kind = opts->target.arch == KCC_ARCH_SH2 ? 0 : opts->target.arch != KCC_ARCH_ARM64 ? 1 :
                               opts->target.platform == KCC_PLATFORM_MACOS ? 0 : 2;
     }
     parser = lexer ? parser_create(lexer) : NULL;
@@ -317,7 +325,7 @@ int main(int argc, char *argv[]) {
         print_usage(argv[0]);
         return 1;
     }
-    if (opts.bare_metal) opts.target.platform = KCC_PLATFORM_NONE;
+    if (opts.bare_metal || opts.target.arch == KCC_ARCH_SH2) opts.target.platform = KCC_PLATFORM_NONE;
     if (!opts.output_file) opts.output_file = opts.compile_only ? "a.o" : "a.out";
 
     int result = compile_file(opts.input_file, opts.output_file, &opts);
