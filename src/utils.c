@@ -182,6 +182,8 @@ const char* ast_node_type_to_string(ASTNodeType type) {
             return "break_statement";
         case AST_CONTINUE_STATEMENT:
             return "continue_statement";
+        case AST_MEMBER_ACCESS:
+            return "member_access";
         case AST_ASM_STATEMENT:
             return "asm_statement";
         case AST_BINARY_OP:

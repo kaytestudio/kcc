@@ -62,7 +62,8 @@ Lexer *lexer_create(const char *input, const char *filename) {
     lexer->line = 1;
     lexer->column = 1;
     lexer->has_error = false;
-    lexer->objc_mode = false;
+    const char *extension = filename ? strrchr(filename, '.') : NULL;
+    lexer->objc_mode = extension && strcmp(extension, ".m") == 0;
     
     return lexer;
 }
@@ -105,6 +106,12 @@ static void skip_whitespace(Lexer *lexer) {
     }
 }
 
+// Words that only Objective-C reserves; "id" and "self" are common names in C
+static bool is_objc_word(TokenType type) {
+    return type == TOKEN_ID || type == TOKEN_YES || type == TOKEN_NO || type == TOKEN_NIL ||
+           type == TOKEN_SELF || type == TOKEN_SUPER;
+}
+
 bool is_keyword(const char *str, TokenType *type) {
     for (int i = 0; keywords[i].keyword != NULL; i++) {
         if (strcmp(str, keywords[i].keyword) == 0) {
@@ -132,7 +139,7 @@ static Token read_identifier(Lexer *lexer) {
     
     token.value = strdup(buffer);
     
-    if (!is_keyword(buffer, &token.type)) {
+    if (!is_keyword(buffer, &token.type) || (is_objc_word(token.type) && !lexer->objc_mode)) {
         token.type = TOKEN_IDENTIFIER;
     }
     

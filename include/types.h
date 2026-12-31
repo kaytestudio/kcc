@@ -358,6 +358,7 @@ typedef enum {
     // NEW: Complex types - ADD THESE
     AST_FUNCTION_POINTER,
     AST_SIZEOF_EXPR,
+    AST_COMPOUND_LITERAL,        // (type){...}; stored like a cast
     AST_CAST_EXPR,
     AST_FLOAT_LITERAL,
     AST_DOUBLE_LITERAL,
@@ -479,6 +480,29 @@ typedef struct {
     ASTNode* operand;         // Expression to dereference
 } PointerDereference;
 
+/** A member of a struct or union. */
+typedef struct RecordField {
+    char *name;                 // NULL for an anonymous struct or union
+    DataType base;
+    int depth;                  // number of '*'
+    int array;                  // element count, 0 when not an array, -1 for []
+    struct RecordType *record;
+    int align;                  // from an aligned attribute, or 0
+    long offset;
+} RecordField;
+
+/** A struct or union type. The parser owns these; the AST points at them. */
+typedef struct RecordType {
+    char *tag;                  // NULL when it has none
+    bool is_union;
+    bool complete;              // its members are known
+    RecordField *fields;
+    int field_count;
+    long size;
+    int align;
+    struct RecordType *next;
+} RecordType;
+
 /**
  * @brief AST Node structure
  *
@@ -496,6 +520,13 @@ struct ASTNode {
     int array_size;              // element count, 0 when written as []
     bool is_static;
     bool is_variadic;            // function takes "..."
+    bool is_weak;                // weak attribute
+    int align;                   // from an aligned attribute, or 0
+    RecordType *record;          // the type, when it is a struct or union
+
+    // Where a value goes in the initializer list that holds it
+    char *init_field;            // .name = value
+    int init_index;              // [index] = value; one more than the index, 0 when not given
 
     // Add ARC metadata
     ARCInfo arc_info;
@@ -835,6 +866,7 @@ typedef struct Parser {
     int type_name_count;
     int type_name_capacity;
     int type_scope_start;        // first entry of the current scope
+    RecordType *records;         // every struct and union type
 } Parser;
 
 /** CPU that kcc generates code for */

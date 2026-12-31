@@ -116,11 +116,7 @@ ASTNode *parser_parse_call_expression(Parser *parser, ASTNode *primary);
 // Add these to parser.h
 bool parser_is_type_specifier_extended(TokenType type);
 ASTNode *parser_parse_typedef(Parser *parser);
-ASTNode *parser_parse_struct(Parser *parser);
-ASTNode *parser_parse_union(Parser *parser);
 ASTNode *parser_parse_enum(Parser *parser);
-ASTNode *parser_parse_struct_member(Parser *parser);
-ASTNode *parser_parse_type_declaration(Parser *parser);
 ASTNode *parser_parse_declaration_extended(Parser *parser);
 // Objective-C AST creators (need to be implemented)
 ASTNode *ast_create_objc_interface(const char *class_name, const char *superclass_name);

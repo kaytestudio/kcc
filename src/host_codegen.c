@@ -8,6 +8,7 @@
  * Model: every expression leaves its value in x0 / rax, extended to 64 bits:
  * with zeros if its type is unsigned, otherwise with copies of the sign. Temporaries go on the stack in 16-byte slots, which keeps the stack
  * aligned for calls at all times. Locals live below the frame pointer.
+ * An expression whose value is a struct or union leaves its address instead.
  *
  * Anything the generator cannot translate is reported as an error; it never
  * emits a placeholder and carries on.
@@ -21,11 +22,13 @@
 #define MAX_LOOP_DEPTH 64
 #define MAX_CALL_ARGS 64
 
-/** A value type: a base type, a pointer depth, and an array length (0 = not an array). */
+/** A value type: a base type, a pointer depth, and an array length (0 = not an array, -1 = no size). */
 typedef struct {
     DataType base;
     int ptr;
     int array;
+    RecordType *record;     // for TYPE_STRUCT and TYPE_UNION
+    bool unaligned;         // may not be on its natural boundary, as in a packed struct
 } CType;
 
 typedef struct {
@@ -46,10 +49,12 @@ typedef struct HostState {
     char **warned;
     int warned_count, warned_cap;
 
+    bool in_function;
     int stack_size;         // bytes of locals in use
     int max_stack_size;     // high-water mark for the current function
     CType return_type;
     int return_label;
+    int return_slot;        // where the address for a large returned struct is kept
     int break_labels[MAX_LOOP_DEPTH];
     int continue_labels[MAX_LOOP_DEPTH];
     int loop_depth;
@@ -116,19 +121,23 @@ static void emit_jump_if_zero(CodeGenerator *cg, int label) {
 // ---------------------------------------------------------------------------
 
 static CType make_type(DataType base, int ptr) {
-    CType type = {base, ptr, 0};
+    CType type = {base, ptr, 0, NULL, false};
     return type;
 }
+
+/** The type of a variable, parameter, cast or function result. */
+static CType node_type(ASTNode *node, DataType base) {
+    CType type = {base, node->pointer_depth, 0, node->record, false};
+    return type;
+}
+
+static bool is_record(CType type) { return type.record && type.ptr == 0 && !type.array; }
 
 static bool is_pointer(CType type) { return type.ptr > 0 && !type.array; }
 static bool is_void(CType type) { return type.base == TYPE_VOID && type.ptr == 0; }
 
 static bool is_supported(CType type) {
-    return type.base == TYPE_VOID || data_type_size(type.base) > 0;
-}
-
-static bool is_char(CType type) {
-    return type.ptr == 0 && data_type_size(type.base) == 1;
+    return type.base == TYPE_VOID || type.record || data_type_size(type.base) > 0;
 }
 
 /** Plain char is signed on every x86-64 system and on Apple's arm64, but not on other arm64 ones. */
@@ -168,15 +177,30 @@ static DataType common_type(DataType a, DataType b) {
 
 /** Size of one value (one element, for an array). */
 static int scalar_size(CType type) {
+    if (type.base == TYPE_FUNCTION_POINTER) return 8;
     if (type.ptr > 0) return 8;
     if (type.base == TYPE_VOID) return 1;   // GNU-style void* arithmetic
+    if (type.record) return (int)type.record->size;
     int size = data_type_size(type.base);
     return size ? size : 4;                 // an unsupported type, already reported
 }
 
-/** How far to shift to multiply by an element size (1, 2, 4 or 8). */
+static int type_align(CType type) {
+    if (type.ptr == 0 && type.record) return type.record->align;
+    return scalar_size(type);
+}
+
+static long object_size(CType type) {
+    long size = scalar_size(type);
+    return type.array > 0 ? size * type.array : type.array < 0 ? 0 : size;
+}
+
+/** The shift that multiplies by a size, or -1 if it is not a power of two. */
 static int size_shift(int size) {
-    return size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3;
+    for (int shift = 0; shift < 31; shift++) {
+        if (size == 1 << shift) return shift;
+    }
+    return -1;
 }
 
 /** Size of what a pointer points at. */
@@ -186,6 +210,8 @@ static int pointee_size(CType type) {
 }
 
 /** An array used as a value becomes a pointer to its first element. */
+static void emit_narrow(CodeGenerator *cg, CType type);
+
 static CType decay(CType type) {
     if (type.array) {
         type.array = 0;
@@ -217,10 +243,19 @@ static ASTNode *find_function(HostState *hs, const char *name) {
     return found;
 }
 
-static Variable *add_local(CodeGenerator *cg, const char *name, CType type) {
+static Variable *add_local(CodeGenerator *cg, const char *name, CType type, int align) {
     HostState *hs = cg->host;
-    long size = (long)scalar_size(type) * (type.array ? type.array : 1);
-    int align = scalar_size(type);
+    long size = object_size(type);
+    if (align < type_align(type)) align = type_align(type);
+    if (type.array || is_record(type)) {
+        // Lets a whole object be cleared and passed in registers 8 bytes at a time
+        if (align < 8) align = 8;
+        size = (size + 7) & ~7L;
+    }
+    if (align > 16) {
+        error_report(ERROR_SEMANTIC, 0, 0, "Local variable '%s' cannot be aligned to more than 16 bytes", name);
+        align = 16;
+    }
     long offset = (hs->stack_size + size + align - 1) / align * align;
     if (offset > INT32_MAX / 2) {
         error_fatal("Local variable '%s' is too large", name);
@@ -280,14 +315,136 @@ static void pop_second(CodeGenerator *cg) {
     }
 }
 
-static void emit_local_address(CodeGenerator *cg, int offset) {
+/** Puts a local's address into arm64 register x<arm> or an x86-64 register. */
+static void emit_local_address_in(CodeGenerator *cg, int offset, int arm, const char *x86) {
     if (!IS_ARM(cg)) {
-        codegen_emit(cg, "    leaq -%d(%%rbp), %%rax", offset);
+        codegen_emit(cg, "    leaq -%d(%%rbp), %s", offset, x86);
     } else if (offset <= 4095) {
-        codegen_emit(cg, "    sub x0, x29, #%d", offset);
+        codegen_emit(cg, "    sub x%d, x29, #%d", arm, offset);
     } else {
-        arm_load_const(cg, 0, offset);
-        codegen_emit(cg, "    sub x0, x29, x0");
+        arm_load_const(cg, arm, offset);
+        codegen_emit(cg, "    sub x%d, x29, x%d", arm, arm);
+    }
+}
+
+static void emit_local_address(CodeGenerator *cg, int offset) {
+    emit_local_address_in(cg, offset, 0, "%rax");
+}
+
+/** Puts an address relative to the stack pointer into a register. Uses x9. */
+static void emit_stack_address(CodeGenerator *cg, int offset, int arm, const char *x86) {
+    if (!IS_ARM(cg)) {
+        codegen_emit(cg, "    leaq %d(%%rsp), %s", offset, x86);
+    } else if (offset <= 4095) {
+        codegen_emit(cg, "    add x%d, sp, #%d", arm, offset);
+    } else {
+        arm_load_const(cg, 9, offset);
+        codegen_emit(cg, "    add x%d, sp, x9", arm);
+    }
+}
+
+/** Moves the stack pointer down by a multiple of 16, or up if negative. Uses x9. */
+static void emit_reserve_stack(CodeGenerator *cg, int size) {
+    if (!size) return;
+    const char *op = IS_ARM(cg) ? (size > 0 ? "sub" : "add") : (size > 0 ? "subq" : "addq");
+    if (size < 0) size = -size;
+    if (!IS_ARM(cg)) {
+        codegen_emit(cg, "    %s $%d, %%rsp", op, size);
+    } else if (size <= 4095) {
+        codegen_emit(cg, "    %s sp, sp, #%d", op, size);
+    } else {
+        arm_load_const(cg, 9, size);
+        codegen_emit(cg, "    %s sp, sp, x9", op);
+    }
+}
+
+/** Adds a constant to the address in x0 / rax. */
+static void emit_add_offset(CodeGenerator *cg, long offset) {
+    if (!offset) return;
+    if (!IS_ARM(cg)) {
+        codegen_emit(cg, "    addq $%ld, %%rax", offset);
+    } else if (offset <= 4095) {
+        codegen_emit(cg, "    add x0, x0, #%ld", offset);
+    } else {
+        arm_load_const(cg, 9, offset);
+        codegen_emit(cg, "    add x0, x0, x9");
+    }
+}
+
+/**
+ * Copies a struct from the address in x0 / rax to the one in x1 / rcx, and
+ * leaves the destination in x0 / rax. Moves pieces no larger than the type's
+ * alignment, or single bytes if either side is unaligned.
+ * Uses x9 to x12, or rdx, rsi, rdi and r8.
+ */
+static void emit_copy(CodeGenerator *cg, CType type) {
+    int size = scalar_size(type), piece = type.unaligned ? 1 : type_align(type) > 8 ? 8 : type_align(type);
+    int count = size / piece;
+    const char *arm_op = piece == 1 ? "b" : piece == 2 ? "h" : "", *arm_reg = piece == 8 ? "x9" : "w9";
+    const char *x86_op = piece == 1 ? "movb" : piece == 2 ? "movw" : piece == 4 ? "movl" : "movq";
+    const char *x86_reg = piece == 1 ? "%dl" : piece == 2 ? "%dx" : piece == 4 ? "%edx" : "%rdx";
+    if (count <= 16) {
+        for (int at = 0; at < size; at += piece) {
+            if (IS_ARM(cg)) {
+                codegen_emit(cg, "    ldr%s %s, [x0, #%d]", arm_op, arm_reg, at);
+                codegen_emit(cg, "    str%s %s, [x1, #%d]", arm_op, arm_reg, at);
+            } else {
+                codegen_emit(cg, "    %s %d(%%rax), %s", x86_op, at, x86_reg);
+                codegen_emit(cg, "    %s %s, %d(%%rcx)", x86_op, x86_reg, at);
+            }
+        }
+    } else {
+        int loop = new_label(cg);
+        if (IS_ARM(cg)) {
+            codegen_emit(cg, "    mov x11, x0");
+            codegen_emit(cg, "    mov x12, x1");
+            arm_load_const(cg, 10, count);
+            emit_label(cg, loop);
+            codegen_emit(cg, "    ldr%s %s, [x11], #%d", arm_op, arm_reg, piece);
+            codegen_emit(cg, "    str%s %s, [x12], #%d", arm_op, arm_reg, piece);
+            codegen_emit(cg, "    subs x10, x10, #1");
+            codegen_emit(cg, "    b.ne %s%d", label_prefix(cg), loop);
+        } else {
+            codegen_emit(cg, "    movq %%rax, %%rsi");
+            codegen_emit(cg, "    movq %%rcx, %%rdi");
+            codegen_emit(cg, "    movl $%d, %%r8d", count);
+            emit_label(cg, loop);
+            codegen_emit(cg, "    %s (%%rsi), %s", x86_op, x86_reg);
+            codegen_emit(cg, "    %s %s, (%%rdi)", x86_op, x86_reg);
+            codegen_emit(cg, "    addq $%d, %%rsi", piece);
+            codegen_emit(cg, "    addq $%d, %%rdi", piece);
+            codegen_emit(cg, "    decl %%r8d");
+            codegen_emit(cg, "    jne %s%d", label_prefix(cg), loop);
+        }
+    }
+    EMIT(cg, "mov x0, x1", "movq %rcx, %rax");
+}
+
+/** Clears a local array or struct; these are aligned to 8 bytes and padded to match. */
+static void emit_clear_local(CodeGenerator *cg, int offset, long size) {
+    long count = (size + 7) / 8;
+    if (count <= 8) {
+        emit_local_address(cg, offset);
+        for (long i = 0; i < count; i++) {
+            codegen_emit(cg, IS_ARM(cg) ? "    str xzr, [x0, #%ld]" : "    movq $0, %ld(%%rax)", i * 8);
+        }
+        return;
+    }
+    int loop = new_label(cg);
+    emit_local_address(cg, offset);
+    if (IS_ARM(cg)) {
+        arm_load_const(cg, 1, count);
+        emit_label(cg, loop);
+        codegen_emit(cg, "    str xzr, [x0], #8");
+        codegen_emit(cg, "    subs x1, x1, #1");
+        codegen_emit(cg, "    b.ne %s%d", label_prefix(cg), loop);
+    } else {
+        codegen_emit(cg, "    movq $%ld, %%rcx", count);
+        emit_label(cg, loop);
+        codegen_emit(cg, "    movq $0, (%%rax)");
+        codegen_emit(cg, "    addq $8, %%rax");
+        codegen_emit(cg, "    decq %%rcx");
+        codegen_emit(cg, "    jne %s%d", label_prefix(cg), loop);
     }
 }
 
@@ -307,6 +464,18 @@ static void emit_symbol_address(CodeGenerator *cg, const char *prefix, const cha
 /** Replaces the address in x0 / rax with the value stored there. */
 static void emit_load(CodeGenerator *cg, CType type) {
     bool zero = is_unsigned(cg, type);
+    if (type.unaligned && IS_ARM(cg) && scalar_size(type) > 1) {
+        // arm64 can be set to refuse unaligned access, so go byte by byte
+        int size = scalar_size(type);
+        codegen_emit(cg, "    ldrb w9, [x0]");
+        for (int i = 1; i < size; i++) {
+            codegen_emit(cg, "    ldrb w10, [x0, #%d]", i);
+            codegen_emit(cg, "    orr x9, x9, x10, lsl #%d", i * 8);
+        }
+        codegen_emit(cg, "    mov x0, x9");
+        emit_narrow(cg, type);
+        return;
+    }
     switch (scalar_size(type)) {
         case 1:
             if (zero) EMIT(cg, "ldrb w0, [x0]", "movzbl (%rax), %eax");
@@ -326,6 +495,14 @@ static void emit_load(CodeGenerator *cg, CType type) {
 
 /** Stores x0 / rax at the address in x1 / rcx. */
 static void emit_store(CodeGenerator *cg, CType type) {
+    if (type.unaligned && IS_ARM(cg) && scalar_size(type) > 1) {
+        codegen_emit(cg, "    strb w0, [x1]");
+        for (int i = 1; i < scalar_size(type); i++) {
+            codegen_emit(cg, "    lsr x9, x0, #%d", i * 8);
+            codegen_emit(cg, "    strb w9, [x1, #%d]", i);
+        }
+        return;
+    }
     switch (scalar_size(type)) {
         case 1: EMIT(cg, "strb w0, [x1]", "movb %al, (%rcx)"); break;
         case 2: EMIT(cg, "strh w0, [x1]", "movw %ax, (%rcx)"); break;
@@ -336,7 +513,7 @@ static void emit_store(CodeGenerator *cg, CType type) {
 
 /** Truncates x0 / rax to the type and extends it back to 64 bits. */
 static void emit_narrow(CodeGenerator *cg, CType type) {
-    if (is_void(type)) return;
+    if (is_void(type) || is_record(type)) return;
     bool zero = is_unsigned(cg, type);
     switch (scalar_size(type)) {
         case 1:
@@ -355,19 +532,26 @@ static void emit_narrow(CodeGenerator *cg, CType type) {
     }
 }
 
-/** Multiplies x0 / rax by an element size. */
+/** Multiplies x0 / rax by an element size. Uses x9. */
 static void emit_scale(CodeGenerator *cg, int size) {
-    if (size == 1) return;
     int shift = size_shift(size);
-    codegen_emit(cg, IS_ARM(cg) ? "    lsl x0, x0, #%d" : "    shlq $%d, %%rax", shift);
+    if (shift == 0) return;
+    if (shift > 0) {
+        codegen_emit(cg, IS_ARM(cg) ? "    lsl x0, x0, #%d" : "    shlq $%d, %%rax", shift);
+    } else if (IS_ARM(cg)) {
+        arm_load_const(cg, 9, size);
+        codegen_emit(cg, "    mul x0, x0, x9");
+    } else {
+        codegen_emit(cg, "    imulq $%d, %%rax, %%rax", size);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Expressions
 // ---------------------------------------------------------------------------
 
-/** Evaluates an expression whose value is needed (so not void). */
-static CType gen_value(CodeGenerator *cg, ASTNode *node) {
+/** Evaluates an expression whose value is needed (so not void). It can be a struct. */
+static CType gen_object(CodeGenerator *cg, ASTNode *node) {
     CType type = gen_expr(cg, node);
     if (is_void(type)) {
         fail(node, "A void value is used in an expression");
@@ -375,6 +559,51 @@ static CType gen_value(CodeGenerator *cg, ASTNode *node) {
     }
     return type;
 }
+
+/** Evaluates an expression that must be a number or a pointer. */
+static CType gen_value(CodeGenerator *cg, ASTNode *node) {
+    CType type = gen_object(cg, node);
+    if (is_record(type)) {
+        fail(node, "A struct or union cannot be used here");
+        return make_type(TYPE_INT, 0);
+    }
+    return type;
+}
+
+/** The size a pointer moves by, which has to be known. */
+static int step_size(ASTNode *node, CType pointer) {
+    int size = pointee_size(pointer);
+    if (size > 0) return size;
+    fail(node, "The type this points to is not complete");
+    return 1;
+}
+
+/** Finds a member, also inside anonymous structs and unions, and its total offset. */
+static RecordField *find_field(RecordType *record, const char *name, long *offset) {
+    for (int i = 0; i < record->field_count; i++) {
+        RecordField *field = &record->fields[i];
+        if (field->name && strcmp(field->name, name) == 0) {
+            *offset += field->offset;
+            return field;
+        }
+        if (!field->name) {
+            long inner = *offset + field->offset;
+            RecordField *found = find_field(field->record, name, &inner);
+            if (found) {
+                *offset = inner;
+                return found;
+            }
+        }
+    }
+    return NULL;
+}
+
+static CType field_type(RecordField *field) {
+    CType type = {field->base, field->depth, field->array, field->record, false};
+    return type;
+}
+
+static CType gen_compound_literal(CodeGenerator *cg, ASTNode *node);
 
 /** Puts the address of an lvalue into x0 / rax and returns the lvalue's type. */
 static CType gen_address(CodeGenerator *cg, ASTNode *node) {
@@ -412,7 +641,7 @@ static CType gen_address(CodeGenerator *cg, ASTNode *node) {
             push(cg);
             CType index = gen_value(cg, node->data.array_access.index_expr);
             if (is_pointer(index)) fail(node, "An array index must be an integer");
-            emit_scale(cg, pointee_size(base));
+            emit_scale(cg, step_size(node, base));
             pop_second(cg);
             EMIT(cg, "add x0, x1, x0", "addq %rcx, %rax");
             base.ptr--;
@@ -429,6 +658,53 @@ static CType gen_address(CodeGenerator *cg, ASTNode *node) {
             type.ptr--;
             if (is_void(type)) fail(node, "Cannot dereference a void pointer");
             return type;
+        }
+
+        case AST_MEMBER_ACCESS: {
+            const char *name = node->data.binary_expr.right->data.identifier.name;
+            CType type;
+            if (node->data.binary_expr.operator == TOKEN_ARROW) {
+                type = gen_object(cg, node->data.binary_expr.left);
+                if (is_pointer(type)) type.ptr--;
+                else type.record = NULL;
+            } else {
+                type = gen_address(cg, node->data.binary_expr.left);
+            }
+            if (!is_record(type)) {
+                fail(node, "'%s' needs a %s a struct or union before it",
+                     node->data.binary_expr.operator == TOKEN_ARROW ? "->" : ".",
+                     node->data.binary_expr.operator == TOKEN_ARROW ? "pointer to" : "value of");
+                return fallback;
+            }
+            if (!type.record->complete) {
+                fail(node, "'%s' is declared but its members are not", type.record->tag);
+                return fallback;
+            }
+            long offset = 0;
+            RecordField *field = find_field(type.record, name, &offset);
+            if (!field) {
+                fail(node, "There is no member called '%s'", name);
+                return fallback;
+            }
+            emit_add_offset(cg, offset);
+            CType member = field_type(field), element = member;
+            element.array = 0;
+            int need = type_align(element);
+            member.unaligned = type.unaligned || type.record->align < need || offset % need;
+            return member;
+        }
+
+        case AST_COMPOUND_LITERAL:
+            return gen_compound_literal(cg, node);
+
+        case AST_FUNCTION_CALL:
+        case AST_ASSIGNMENT:
+        case AST_TERNARY_OP: {
+            // f().member: a struct's value is already an address
+            CType type = gen_expr(cg, node);
+            if (is_record(type)) return type;
+            fail(node, "Expression is not assignable");
+            return fallback;
         }
 
         default:
@@ -482,18 +758,25 @@ static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType 
 
     if (left_ptr || right_ptr) {
         if (op == TOKEN_MINUS && left_ptr && right_ptr) {
-            int size = pointee_size(left);
+            int size = step_size(node, left);
             if (size != pointee_size(right)) fail(node, "Subtracting pointers to different types");
             EMIT(cg, "sub x0, x1, x0", "subq %rax, %rcx");
             if (!IS_ARM(cg)) codegen_emit(cg, "    movq %%rcx, %%rax");
-            if (size > 1) {
+            if (size_shift(size) > 0) {
                 codegen_emit(cg, IS_ARM(cg) ? "    asr x0, x0, #%d" : "    sarq $%d, %%rax",
                              size_shift(size));
+            } else if (size > 1 && IS_ARM(cg)) {
+                arm_load_const(cg, 9, size);
+                codegen_emit(cg, "    sdiv x0, x0, x9");
+            } else if (size > 1) {
+                codegen_emit(cg, "    movl $%d, %%ecx", size);
+                codegen_emit(cg, "    cqto");
+                codegen_emit(cg, "    idivq %%rcx");
             }
             return make_type(TYPE_LONG, 0);
         }
         if ((op == TOKEN_PLUS || op == TOKEN_MINUS) && left_ptr && !right_ptr) {
-            emit_scale(cg, pointee_size(left));
+            emit_scale(cg, step_size(node, left));
             if (op == TOKEN_PLUS) {
                 EMIT(cg, "add x0, x1, x0", "addq %rcx, %rax");
             } else {
@@ -503,12 +786,13 @@ static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType 
             return left;
         }
         if (op == TOKEN_PLUS && right_ptr && !left_ptr) {
-            int size = pointee_size(right);
-            int shift = size_shift(size);
+            int size = step_size(node, right);
             if (IS_ARM(cg)) {
-                codegen_emit(cg, "    add x0, x0, x1, lsl #%d", shift);
+                arm_load_const(cg, 9, size);
+                codegen_emit(cg, "    madd x0, x1, x9, x0");
             } else {
-                codegen_emit(cg, "    leaq (%%rax,%%rcx,%d), %%rax", size);
+                codegen_emit(cg, "    imulq $%d, %%rcx, %%rcx", size);
+                codegen_emit(cg, "    addq %%rcx, %%rax");
             }
             return right;
         }
@@ -600,6 +884,14 @@ static CType gen_logical(CodeGenerator *cg, ASTNode *node) {
 
 /** Checks an implicit conversion; pointers and integers don't mix, except for 0. */
 static void check_assignable(ASTNode *node, CType to, CType from, ASTNode *value) {
+    if (is_record(to) || is_record(from)) {
+        if (!is_record(to) || !is_record(from) || to.record != from.record) {
+            fail(node, "These struct or union types do not match");
+        } else if (!to.record->complete) {
+            fail(node, "'%s' is declared but its members are not", to.record->tag);
+        }
+        return;
+    }
     bool zero = value && value->type == AST_NUMBER_LITERAL && value->data.number.value == 0;
     if (is_pointer(to) && !is_pointer(from) && !zero) {
         fail(node, "Cannot convert an integer to a pointer");
@@ -618,7 +910,18 @@ static CType gen_assignment(CodeGenerator *cg, ASTNode *node) {
         fail(node, "Cannot assign to an array");
         return decay(type);
     }
+    if (!is_supported(type)) fail(node, "The type of this member is not supported");
     push(cg);
+
+    if (is_record(type)) {
+        CType from = make_type(TYPE_INT, 0);
+        if (op == TOKEN_UNKNOWN) from = gen_object(cg, value);
+        check_assignable(node, type, from, value);
+        pop_second(cg);
+        type.unaligned |= from.unaligned;
+        emit_copy(cg, type);
+        return type;
+    }
 
     if (op == TOKEN_UNKNOWN) {
         CType from = gen_value(cg, value);
@@ -676,7 +979,75 @@ static int stack_arg_offset(CodeGenerator *cg, CType type, bool is_vararg, int *
 }
 
 static CType param_type(ASTNode *param) {
-    return make_type(param->data.parameter.param_type, param->pointer_depth);
+    return node_type(param, param->data.parameter.param_type);
+}
+
+/** True if a packed struct has a member that is not on its natural boundary. */
+static bool has_unaligned_member(RecordType *record, long base) {
+    for (int i = 0; i < record->field_count; i++) {
+        CType type = field_type(&record->fields[i]);
+        long offset = base + record->fields[i].offset;
+        int count = type.array > 0 ? type.array : 1;
+        type.array = 0;
+        for (int j = 0; j < count; j++, offset += scalar_size(type)) {
+            if (offset % type_align(type)) return true;
+            if (is_record(type) && has_unaligned_member(type.record, offset)) return true;
+        }
+    }
+    return false;
+}
+
+/** Structs that don't fit in two registers are returned through a pointer. */
+static bool is_returned_in_memory(CodeGenerator *cg, CType type) {
+    return is_record(type) && (scalar_size(type) > 16 ||
+                               (!IS_ARM(cg) && has_unaligned_member(type.record, 0)));
+}
+
+/** Where the calling convention puts an argument. */
+typedef struct {
+    int reg;            // its first register, or -1 when it is on the stack
+    int offset;         // on the stack, from the start of the arguments
+    bool by_address;    // a pointer to a copy is passed in its place
+} ArgPlace;
+
+/**
+ * Places the arguments of a call. `named` of them are not part of "...", and
+ * the first `used_regs` registers are taken. Returns the stack space needed.
+ */
+static int place_arguments(CodeGenerator *cg, ASTNode *node, CType *types, int count, int named,
+                           int used_regs, ArgPlace *places) {
+    int max_regs = IS_ARM(cg) ? 8 : 6, reg = used_regs, cursor = 0;
+    for (int i = 0; i < count; i++) {
+        CType type = types[i];
+        // Apple's arm64 ABI passes every variadic argument on the stack.
+        bool stack_only = IS_ARM(cg) && IS_MACOS(cg) && i >= named;
+        int units = 1;
+        places[i] = (ArgPlace){-1, 0, false};
+        if (is_record(type)) {
+            if (type.record->align > 8) {
+                fail(node, "Passing a struct aligned to more than 8 bytes is not supported");
+            }
+            if (IS_ARM(cg) && scalar_size(type) > 16) {
+                places[i].by_address = true;
+                type = make_type(TYPE_VOID, 1);
+            } else {
+                units = (scalar_size(type) + 7) / 8;
+                if (!IS_ARM(cg) && is_returned_in_memory(cg, type)) stack_only = true;
+            }
+        }
+        if (!stack_only && reg + units <= max_regs) {
+            places[i].reg = reg;
+            reg += units;
+        } else if (is_record(type)) {
+            cursor = (cursor + 7) & ~7;
+            places[i].offset = cursor;
+            cursor += units * 8;
+            if (IS_ARM(cg) && !stack_only) reg = max_regs;     // nothing after it uses them
+        } else {
+            places[i].offset = stack_arg_offset(cg, type, i >= named, &cursor);
+        }
+    }
+    return (cursor + 7) & ~7;
 }
 
 static CType gen_call(CodeGenerator *cg, ASTNode *node) {
@@ -703,8 +1074,8 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
     if (func) {
         int params = func->data.function_decl.parameter_count;
         variadic = func->is_variadic;
-        result = make_type(func->data.function_decl.return_type, func->pointer_depth);
-        if (!is_supported(result)) {
+        result = node_type(func, func->data.function_decl.return_type);
+        if (!is_supported(result) || (is_record(result) && !result.record->complete)) {
             fail(node, "The return type of '%s' is not supported", name);
             return make_type(TYPE_INT, 0);
         }
@@ -738,7 +1109,7 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
     // Evaluate left to right into 16-byte temporaries.
     CType types[MAX_CALL_ARGS];
     for (int i = 0; i < count; i++) {
-        types[i] = gen_value(cg, args[i]);
+        types[i] = gen_object(cg, args[i]);
         if (func && i < func->data.function_decl.parameter_count) {
             CType want = param_type(func->data.function_decl.parameters[i]);
             if (!is_supported(want)) {
@@ -751,35 +1122,74 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
         push(cg);
     }
 
-    int max_regs = IS_ARM(cg) ? 8 : 6;
-    int reg_args = count < max_regs ? count : max_regs;
-    // Apple's arm64 ABI passes every variadic argument on the stack.
-    if (IS_ARM(cg) && IS_MACOS(cg) && variadic && named < reg_args) reg_args = named;
-
-    int offsets[MAX_CALL_ARGS], area = 0;
-    for (int i = reg_args; i < count; i++) {
-        offsets[i] = stack_arg_offset(cg, types[i], i >= named, &area);
+    // The result of a call that returns a struct goes in a slot of its own.
+    bool in_memory = is_returned_in_memory(cg, result);
+    int result_slot = 0;
+    if (is_record(result)) {
+        CType slot = result;
+        if (!in_memory) slot = (CType){TYPE_LONG, 0, 2, NULL, false};
+        result_slot = add_local(cg, "", slot, 8)->offset;
     }
-    area = (area + 15) & ~15;
 
-#define TEMP_OFFSET(i) (area + 16 * (count - 1 - (i)))
-    if (area) codegen_emit(cg, IS_ARM(cg) ? "    sub sp, sp, #%d" : "    subq $%d, %%rsp", area);
-    for (int i = reg_args; i < count; i++) {
-        int size = 8;
-        if (IS_ARM(cg) && IS_MACOS(cg) && i < named) size = scalar_size(types[i]);
-        if (IS_ARM(cg)) {
-            codegen_emit(cg, "    ldr x9, [sp, #%d]", TEMP_OFFSET(i));
-            codegen_emit(cg, "    %s %s9, [sp, #%d]", size == 1 ? "strb" : size == 2 ? "strh" : "str",
-                         size == 8 ? "x" : "w", offsets[i]);
-        } else {
-            codegen_emit(cg, "    movq %d(%%rsp), %%rax", TEMP_OFFSET(i));
-            codegen_emit(cg, "    movq %%rax, %d(%%rsp)", offsets[i]);
+    ArgPlace places[MAX_CALL_ARGS];
+    int copies[MAX_CALL_ARGS];
+    int area = place_arguments(cg, node, types, count, named, in_memory && !IS_ARM(cg), places);
+    // Structs passed in registers or by address are first copied above the arguments.
+    for (int i = 0; i < count; i++) {
+        copies[i] = places[i].offset;
+        if (is_record(types[i]) && (places[i].reg >= 0 || places[i].by_address)) {
+            copies[i] = area;
+            area += (scalar_size(types[i]) + 7) & ~7;
         }
     }
-    for (int i = 0; i < reg_args; i++) {
-        if (IS_ARM(cg)) codegen_emit(cg, "    ldr x%d, [sp, #%d]", i, TEMP_OFFSET(i));
-        else codegen_emit(cg, "    movq %d(%%rsp), %s", TEMP_OFFSET(i), x86_regs[i]);
+    area = (area + 15) & ~15;
+    if (area > 16384) {
+        fail(node, "The arguments of '%s' are too large", name);
+        return result;
     }
+
+#define TEMP_OFFSET(i) (area + 16 * (count - 1 - (i)))
+    emit_reserve_stack(cg, area);
+    for (int i = 0; i < count; i++) {
+        if (!is_record(types[i])) continue;
+        if (IS_ARM(cg)) codegen_emit(cg, "    ldr x0, [sp, #%d]", TEMP_OFFSET(i));
+        else codegen_emit(cg, "    movq %d(%%rsp), %%rax", TEMP_OFFSET(i));
+        emit_stack_address(cg, copies[i], 1, "%rcx");
+        emit_copy(cg, types[i]);
+    }
+    for (int i = 0; i < count; i++) {
+        if (places[i].reg >= 0 || (is_record(types[i]) && !places[i].by_address)) continue;
+        int size = 8;
+        if (IS_ARM(cg) && IS_MACOS(cg) && i < named && !is_record(types[i])) size = scalar_size(types[i]);
+        if (IS_ARM(cg)) {
+            if (places[i].by_address) {
+                emit_stack_address(cg, copies[i], 10, "");
+                codegen_emit(cg, "    str x10, [sp, #%d]", places[i].offset);
+                continue;
+            }
+            codegen_emit(cg, "    ldr x9, [sp, #%d]", TEMP_OFFSET(i));
+            codegen_emit(cg, "    %s %s9, [sp, #%d]", size == 1 ? "strb" : size == 2 ? "strh" : "str",
+                         size == 8 ? "x" : "w", places[i].offset);
+        } else {
+            codegen_emit(cg, "    movq %d(%%rsp), %%rax", TEMP_OFFSET(i));
+            codegen_emit(cg, "    movq %%rax, %d(%%rsp)", places[i].offset);
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        int reg = places[i].reg;
+        if (reg < 0) continue;
+        if (places[i].by_address) {
+            emit_stack_address(cg, copies[i], reg, "");
+            continue;
+        }
+        int units = is_record(types[i]) ? (scalar_size(types[i]) + 7) / 8 : 1;
+        int from = is_record(types[i]) ? copies[i] : TEMP_OFFSET(i);
+        for (int unit = 0; unit < units; unit++) {
+            if (IS_ARM(cg)) codegen_emit(cg, "    ldr x%d, [sp, #%d]", reg + unit, from + unit * 8);
+            else codegen_emit(cg, "    movq %d(%%rsp), %s", from + unit * 8, x86_regs[reg + unit]);
+        }
+    }
+    if (in_memory) emit_local_address_in(cg, result_slot, 8, "%rdi");
 #undef TEMP_OFFSET
 
     if (IS_ARM(cg)) {
@@ -788,11 +1198,449 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
         codegen_emit(cg, "    xorl %%eax, %%eax");  // no vector registers used, for variadics
         codegen_emit(cg, "    callq %s%s%s", sym_prefix(cg), name, IS_MACOS(cg) ? "" : "@PLT");
     }
-    int cleanup = area + 16 * count;
-    if (cleanup) codegen_emit(cg, IS_ARM(cg) ? "    add sp, sp, #%d" : "    addq $%d, %%rsp", cleanup);
+    emit_reserve_stack(cg, -(area + 16 * count));
 
+    if (is_record(result)) {
+        if (!in_memory) {
+            emit_local_address_in(cg, result_slot, 10, "%rcx");
+            EMIT(cg, "stp x0, x1, [x10]", "movq %rax, (%rcx)");
+            if (!IS_ARM(cg)) codegen_emit(cg, "    movq %%rdx, 8(%%rcx)");
+        }
+        emit_local_address(cg, result_slot);
+    }
     emit_narrow(cg, result);
     return result;
+}
+
+// ---------------------------------------------------------------------------
+// Types and constants
+// ---------------------------------------------------------------------------
+
+/**
+ * Finds the type of an expression by generating code for it and throwing the
+ * code away. An array keeps its type if `keep_array` is set.
+ */
+static CType type_of(CodeGenerator *cg, ASTNode *node, bool keep_array) {
+    HostState *hs = cg->host;
+    FILE *output = cg->output_file;
+    char *text = NULL;
+    size_t length = 0;
+    int strings = hs->string_count, locals = hs->local_count;
+    int stack = hs->stack_size, max_stack = hs->max_stack_size;
+    cg->output_file = open_memstream(&text, &length);
+    if (!cg->output_file) error_fatal("Out of memory in code generator");
+
+    CType type;
+    switch (node->type) {
+        case AST_IDENTIFIER:
+        case AST_ARRAY_ACCESS:
+        case AST_POINTER_DEREFERENCE:
+        case AST_MEMBER_ACCESS:
+        case AST_COMPOUND_LITERAL:
+            type = gen_address(cg, node);
+            if (!keep_array) type = decay(type);
+            break;
+        default:
+            type = gen_expr(cg, node);
+            break;
+    }
+
+    fclose(cg->output_file);
+    free(text);
+    cg->output_file = output;
+    while (hs->string_count > strings) free(hs->strings[--hs->string_count]);
+    leave_scope(hs, locals, stack);
+    hs->max_stack_size = max_stack;
+    return type;
+}
+
+static long size_of(CodeGenerator *cg, ASTNode *node) {
+    ASTNode *operand = node->data.sizeof_expr.operand;
+    if (!operand) return 1;     // already reported
+    if (operand->type == AST_STRING_LITERAL) {
+        char *bytes = strdup(operand->data.string.value);
+        int length = codegen_decode_string(operand->data.string.value, bytes);
+        free(bytes);
+        return length + 1;
+    }
+    CType type = type_of(cg, operand, true);
+    long size = is_void(type) ? 0 : object_size(type);
+    if (size > 0) return size;
+    fail(node, "The size of this expression is not known");
+    return 1;
+}
+
+/** Converts a constant to an integer type. */
+static long convert_const(bool char_unsigned, long value, DataType type) {
+    int shift = 64 - 8 * data_type_size(type);
+    uint64_t bits = (uint64_t)value << shift;
+    bool zero = type == TYPE_CHAR ? char_unsigned :
+                type == TYPE_UNSIGNED_CHAR || type == TYPE_UNSIGNED_SHORT ||
+                type == TYPE_UNSIGNED_INT || type == TYPE_UNSIGNED_LONG;
+    return zero ? (long)(bits >> shift) : (long)((int64_t)bits >> shift);
+}
+
+/**
+ * Evaluates an integer constant expression. `cg` is NULL while parsing, when
+ * the size of an expression can't be known yet.
+ */
+static bool const_value(CodeGenerator *cg, bool char_unsigned, ASTNode *node, long *value, DataType *type) {
+    long a, b, result;
+    DataType left, right;
+    if (!node) return false;
+    if (node->type == AST_NUMBER_LITERAL) {
+        *value = node->data.number.value;
+        *type = node->data.number.type;
+        return true;
+    }
+    if (node->type == AST_CAST_EXPR && !node->pointer_depth &&
+        data_type_size(node->data.cast_expr.target_type) &&
+        const_value(cg, char_unsigned, node->data.cast_expr.operand, &a, &left)) {
+        *type = node->data.cast_expr.target_type;
+        *value = convert_const(char_unsigned, a, *type);
+        return true;
+    }
+    if (node->type == AST_UNARY_OP && const_value(cg, char_unsigned, node->data.unary_expr.operand, &a, &left)) {
+        *type = promote(left);
+        switch (node->data.unary_expr.operator) {
+            case TOKEN_MINUS:       result = (long)(0 - (uint64_t)a); break;
+            case TOKEN_NOT:         result = !a; *type = TYPE_INT; break;
+            case TOKEN_BITWISE_NOT: result = ~a; break;
+            default: return false;
+        }
+        *value = convert_const(char_unsigned, result, *type);
+        return true;
+    }
+    if (node->type == AST_SIZEOF_EXPR && cg) {
+        *value = size_of(cg, node);
+        *type = TYPE_UNSIGNED_LONG;
+        return true;
+    }
+    if (node->type == AST_TERNARY_OP) {
+        long other;
+        if (!const_value(cg, char_unsigned, node->data.if_stmt.condition, &result, &left) ||
+            !const_value(cg, char_unsigned, node->data.if_stmt.then_stmt, &a, &left) ||
+            !const_value(cg, char_unsigned, node->data.if_stmt.else_stmt, &other, &right)) return false;
+        *type = common_type(left, right);
+        *value = convert_const(char_unsigned, result ? a : other, *type);
+        return true;
+    }
+    if (node->type != AST_BINARY_OP ||
+        !const_value(cg, char_unsigned, node->data.binary_expr.left, &a, &left) ||
+        !const_value(cg, char_unsigned, node->data.binary_expr.right, &b, &right)) {
+        return false;
+    }
+
+    TokenType op = node->data.binary_expr.operator;
+    if (op == TOKEN_LEFT_SHIFT || op == TOKEN_RIGHT_SHIFT) {
+        *type = promote(left);
+        if (b < 0 || b >= 8 * data_type_size(*type)) return false;
+        if (op == TOKEN_LEFT_SHIFT) result = (long)((uint64_t)a << b);
+        else result = *type == TYPE_UNSIGNED_LONG ? (long)((uint64_t)a >> b) : a >> b;
+        *value = convert_const(char_unsigned, result, *type);
+        return true;
+    }
+
+    if (op == TOKEN_AND || op == TOKEN_OR) {
+        *type = TYPE_INT;
+        *value = op == TOKEN_AND ? a && b : a || b;
+        return true;
+    }
+
+    *type = common_type(left, right);
+    a = convert_const(char_unsigned, a, *type);
+    b = convert_const(char_unsigned, b, *type);
+    uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
+    switch (op) {
+        case TOKEN_PLUS:        result = (long)(ua + ub); break;
+        case TOKEN_MINUS:       result = (long)(ua - ub); break;
+        case TOKEN_MULTIPLY:    result = (long)(ua * ub); break;
+        case TOKEN_AMPERSAND:   result = a & b; break;
+        case TOKEN_PIPE:        result = a | b; break;
+        case TOKEN_BITWISE_XOR: result = a ^ b; break;
+        case TOKEN_DIVIDE:
+        case TOKEN_MODULO:
+            if (!b) return false;
+            if (*type == TYPE_UNSIGNED_LONG) result = (long)(op == TOKEN_DIVIDE ? ua / ub : ua % ub);
+            else if (b == -1) result = op == TOKEN_DIVIDE ? (long)(0 - ua) : 0;    // LONG_MIN / -1 traps
+            else result = op == TOKEN_DIVIDE ? a / b : a % b;
+            break;
+        case TOKEN_EQUAL:       *value = a == b; *type = TYPE_INT; return true;
+        case TOKEN_NOT_EQUAL:   *value = a != b; *type = TYPE_INT; return true;
+        case TOKEN_LESS:
+        case TOKEN_GREATER_EQUAL:
+            result = *type == TYPE_UNSIGNED_LONG ? ua < ub : a < b;
+            *value = op == TOKEN_LESS ? result : !result;
+            *type = TYPE_INT;
+            return true;
+        case TOKEN_GREATER:
+        case TOKEN_LESS_EQUAL:
+            result = *type == TYPE_UNSIGNED_LONG ? ua > ub : a > b;
+            *value = op == TOKEN_GREATER ? result : !result;
+            *type = TYPE_INT;
+            return true;
+        default: return false;
+    }
+    *value = convert_const(char_unsigned, result, *type);
+    return true;
+}
+
+
+bool codegen_const_value(ASTNode *node, bool char_unsigned, long *value) {
+    DataType type;
+    return const_value(NULL, char_unsigned, node, value, &type);
+}
+
+// ---------------------------------------------------------------------------
+// Initializers
+// ---------------------------------------------------------------------------
+
+/** One value from an initializer and where in the object it goes. */
+typedef struct {
+    long offset;
+    CType type;         // a char array when the value is a string for it
+    ASTNode *value;
+} InitItem;
+
+typedef struct {
+    InitItem *items;
+    int count, cap;
+} InitList;
+
+static bool is_string_for(CType type, ASTNode *value) {
+    return value->type == AST_STRING_LITERAL && type.array && type.ptr == 0 && !type.record &&
+           data_type_size(type.base) == 1;
+}
+
+static void add_init(InitList *list, CType type, ASTNode *value, long offset) {
+    list->items = grow(list->items, list->count, &list->cap, sizeof(InitItem));
+    list->items[list->count++] = (InitItem){offset, type, value};
+}
+
+/** Forgets what was given for part of an object, which is now given again. */
+static void drop_init(InitList *list, long offset, long size) {
+    int kept = 0;
+    for (int i = 0; i < list->count; i++) {
+        if (list->items[i].offset < offset || list->items[i].offset >= offset + size) {
+            list->items[kept++] = list->items[i];
+        }
+    }
+    list->count = kept;
+}
+
+static int init_members(CodeGenerator *cg, InitList *out, CType type, ASTNode *list, int *at,
+                        long offset, bool braces);
+
+/** Takes the initializer for one object of the given type from list[*at...]. */
+static void init_object(CodeGenerator *cg, InitList *out, CType type, ASTNode *list, int *at, long offset) {
+    ASTNode *value = list->data.array_literal.elements[*at];
+    if (value->type == AST_COMPOUND_LITERAL && is_record(type) && !value->is_array &&
+        !value->pointer_depth && value->record == type.record) {
+        value = value->data.cast_expr.operand;      // the same as only its braces
+    }
+    if (value->type == AST_ARRAY_LITERAL) {
+        int inner = 0;
+        if (type.array || is_record(type)) {
+            // char s[4] = {"abc"} is allowed too
+            if (value->data.array_literal.element_count == 1 &&
+                is_string_for(type, value->data.array_literal.elements[0])) {
+                add_init(out, type, value->data.array_literal.elements[0], offset);
+            } else {
+                init_members(cg, out, type, value, &inner, offset, true);
+            }
+        } else if (value->data.array_literal.element_count == 1) {
+            init_object(cg, out, type, value, &inner, offset);
+        } else {
+            fail(value, "A single value is needed here");
+        }
+        (*at)++;
+    } else if (is_string_for(type, value) || !(type.array || is_record(type)) ||
+               (is_record(type) && is_record(type_of(cg, value, false)))) {
+        add_init(out, type, value, offset);
+        (*at)++;
+    } else {
+        // The braces around this member's own values were left out.
+        init_members(cg, out, type, list, at, offset, false);
+    }
+}
+
+/**
+ * Takes the initializers for the members of a struct or the elements of an
+ * array. Without braces of its own it stops when it has one for each.
+ * Returns the number of elements an array needs.
+ */
+static int init_members(CodeGenerator *cg, InitList *out, CType type, ASTNode *list, int *at,
+                        long offset, bool braces) {
+    int count = list->data.array_literal.element_count, index = 0, needed = 0;
+    CType element = type;
+    element.array = 0;
+    if (type.array ? !scalar_size(element) : !type.record->complete) {
+        fail(list, "The type being initialized is not complete");
+        return 1;
+    }
+    int limit = type.array > 0 ? type.array : type.array < 0 ? INT32_MAX :
+                type.record->is_union ? 1 : type.record->field_count;
+
+    bool overrides = false;
+    while (*at < count) {
+        ASTNode *value = list->data.array_literal.elements[*at];
+        bool designated = value->init_field || value->init_index;
+        if (designated && !braces) break;       // it is for the enclosing object
+        if (designated) {
+            if (type.array ? !value->init_index : !value->init_field) {
+                fail(value, type.array ? "An array has no members to name" : "A struct has no [index]");
+                return needed;
+            }
+            if (type.array) {
+                index = value->init_index - 1;
+            } else {
+                for (index = 0; index < type.record->field_count; index++) {
+                    const char *name = type.record->fields[index].name;
+                    if (name && strcmp(name, value->init_field) == 0) break;
+                }
+                if (index == type.record->field_count) {
+                    fail(value, "There is no member called '%s' to initialize", value->init_field);
+                    return needed;
+                }
+            }
+        }
+        bool named_union_member = designated && !type.array && type.record->is_union;
+        if (index >= limit && !named_union_member) {
+            if (!braces) break;
+            fail(value, "Too many initializers");
+            return needed;
+        }
+
+        CType target = element;
+        long position = offset;
+        if (type.array) {
+            position += (long)index * scalar_size(element);
+        } else {
+            target = field_type(&type.record->fields[index]);
+            position += type.record->fields[index].offset;
+            if (target.array < 0) {
+                fail(value, "Initializing a member without a size is not supported");
+                return needed;
+            }
+        }
+        overrides |= designated;        // from here on, values can replace earlier ones
+        if (overrides) {
+            drop_init(out, named_union_member ? offset : position,
+                      named_union_member ? type.record->size : object_size(target));
+        }
+        init_object(cg, out, target, list, at, position);
+        index++;
+        if (index > needed) needed = index;
+        if (named_union_member) index = limit;
+    }
+    return needed;
+}
+
+/** Lists the values in a variable's initializer. Returns the length of an array. */
+static int list_initializer(CodeGenerator *cg, InitList *out, CType type, ASTNode *init) {
+    if (type.array && init->type == AST_ARRAY_LITERAL &&
+        init->data.array_literal.element_count == 1 &&
+        is_string_for(type, init->data.array_literal.elements[0])) {
+        init = init->data.array_literal.elements[0];
+    }
+    if (is_string_for(type, init)) {
+        add_init(out, type, init, 0);
+        char *bytes = strdup(init->data.string.value);
+        int length = codegen_decode_string(init->data.string.value, bytes);
+        free(bytes);
+        // A string may drop its terminator to fit, as in char s[3] = "abc".
+        if (type.array > 0 && length > type.array) fail(init, "This string is too long for its array");
+        return length + 1;
+    }
+    if (type.array || is_record(type)) {
+        int at = 0;
+        return init_members(cg, out, type, init, &at, 0, true);
+    }
+    ASTNode list = {0};
+    list.type = AST_ARRAY_LITERAL;
+    list.data.array_literal.elements = &init;
+    list.data.array_literal.element_count = 1;
+    int at = 0;
+    init_object(cg, out, type, &list, &at, 0);
+    return 0;
+}
+
+/** Stores the values of a braced initializer in a local variable. */
+static void gen_local_initializer(CodeGenerator *cg, CType type, ASTNode *init, int offset) {
+    InitList list = {0};
+    list_initializer(cg, &list, type, init);
+    emit_clear_local(cg, offset, object_size(type));
+    for (int i = 0; i < list.count; i++) {
+        InitItem *item = &list.items[i];
+        int at = offset - (int)item->offset;
+        if (item->type.array) {
+            char *bytes = strdup(item->value->data.string.value);
+            int length = codegen_decode_string(item->value->data.string.value, bytes);
+            if (length > item->type.array) length = item->type.array;
+            CType byte = make_type(TYPE_CHAR, 0);
+            for (int j = 0; j < length; j++) {
+                if (!bytes[j]) continue;
+                emit_const(cg, bytes[j]);
+                emit_local_address_in(cg, at - j, 1, "%rcx");
+                emit_store(cg, byte);
+            }
+            free(bytes);
+            continue;
+        }
+        if (!is_supported(item->type)) {
+            fail(item->value, "The type of this member is not supported");
+            continue;
+        }
+        CType from = gen_object(cg, item->value);
+        check_assignable(item->value, item->type, from, item->value);
+        emit_local_address_in(cg, at, 1, "%rcx");
+        // The object itself is aligned, so only its members' offsets matter.
+        item->type.unaligned = item->offset % type_align(item->type) != 0;
+        if (is_record(item->type)) {
+            item->type.unaligned |= from.unaligned;
+            emit_copy(cg, item->type);
+        } else {
+            emit_store(cg, item->type);
+        }
+    }
+    free(list.items);
+}
+
+/** Makes the object of a (type){...} expression and leaves its address in x0 / rax. */
+static CType gen_compound_literal(CodeGenerator *cg, ASTNode *node) {
+    HostState *hs = cg->host;
+    CType type = node_type(node, node->data.cast_expr.target_type);
+    ASTNode *init = node->data.cast_expr.operand;
+    if (!hs->in_function) {
+        fail(node, "(type){...} is not supported here outside a function");
+        return make_type(TYPE_INT, 0);
+    }
+    if (!is_supported(type) || is_void(type) || (is_record(type) && !type.record->complete)) {
+        fail(node, "The type of this (type){...} is not supported");
+        return make_type(TYPE_INT, 0);
+    }
+    if (node->is_array) {
+        type.array = node->array_size ? node->array_size : -1;
+        if (type.array < 0) {
+            InitList list = {0};
+            type.array = list_initializer(cg, &list, type, init);
+            free(list.items);
+            if (type.array <= 0) type.array = 1;
+        }
+    }
+    int offset = add_local(cg, "", type, 8)->offset;
+    if (type.array || is_record(type)) {
+        gen_local_initializer(cg, type, init, offset);
+    } else {
+        ASTNode *value = init->data.array_literal.element_count == 1 ?
+                         init->data.array_literal.elements[0] : NULL;
+        if (!value) fail(node, "A single value is needed here");
+        check_assignable(node, type, gen_value(cg, value), value);
+        emit_local_address_in(cg, offset, 1, "%rcx");
+        emit_store(cg, type);
+    }
+    emit_local_address(cg, offset);
+    return type;
 }
 
 static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
@@ -816,9 +1664,16 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
 
         case AST_IDENTIFIER:
         case AST_ARRAY_ACCESS:
+        case AST_MEMBER_ACCESS:
+        case AST_COMPOUND_LITERAL:
         case AST_POINTER_DEREFERENCE: {
             CType type = gen_address(cg, node);
             if (type.array) return decay(type);
+            if (is_record(type)) return type;
+            if (!is_supported(type)) {
+                fail(node, "The type of this member is not supported");
+                return int_type;
+            }
             emit_load(cg, type);
             return type;
         }
@@ -834,13 +1689,21 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
         }
 
         case AST_CAST_EXPR: {
-            CType type = make_type(node->data.cast_expr.target_type, node->pointer_depth);
+            CType type = node_type(node, node->data.cast_expr.target_type);
+            if (is_record(type)) {
+                fail(node, "Cannot cast to a struct or union");
+                return int_type;
+            }
             if (!is_supported(type)) fail(node, "Casting to this type is not supported");
             if (is_void(type)) gen_expr(cg, node->data.cast_expr.operand);
             else gen_value(cg, node->data.cast_expr.operand);
             emit_narrow(cg, type);
             return type;
         }
+
+        case AST_SIZEOF_EXPR:
+            emit_const(cg, size_of(cg, node));
+            return make_type(TYPE_UNSIGNED_LONG, 0);
 
         case AST_ASSIGNMENT:
             return gen_assignment(cg, node);
@@ -893,6 +1756,11 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
             emit_label(cg, other);
             CType b = gen_expr(cg, node->data.if_stmt.else_stmt);
             emit_label(cg, end);
+            if (is_record(a) || is_record(b)) {
+                check_assignable(node, a, b, NULL);
+                a.unaligned |= b.unaligned;
+                return a;
+            }
             if (is_pointer(a)) return a;
             if (is_pointer(b)) return b;
             if (is_void(a) || is_void(b)) return make_type(TYPE_VOID, 0);
@@ -914,47 +1782,44 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
 // ---------------------------------------------------------------------------
 
 /** Works out a variable's type, sizing `int a[] = {...}` from its initializer. */
-static bool declared_type(ASTNode *node, CType *type) {
+static bool declared_type(CodeGenerator *cg, ASTNode *node, CType *type) {
     const char *name = node->data.var_decl.name;
     ASTNode *init = node->data.var_decl.initializer;
-    *type = make_type(node->data.var_decl.var_type, node->pointer_depth);
+    *type = node_type(node, node->data.var_decl.var_type);
 
     if (node->data.var_decl.type_node || !is_supported(*type)) {
-        fail(node, "The type of '%s' is not supported (use integers, or pointers to them)", name);
+        fail(node, "The type of '%s' is not supported (use integers, structs, or pointers to them)", name);
         return false;
     }
     if (is_void(*type)) {
         fail(node, "Variable '%s' cannot be void", name);
         return false;
     }
+    if (is_record(*type) && !type->record->complete) {
+        fail(node, "The struct or union type of '%s' is declared but its members are not", name);
+        return false;
+    }
     if (!node->is_array) {
-        if (init && init->type == AST_ARRAY_LITERAL) {
-            fail(node, "'%s' is not an array", name);
+        if (init && init->type == AST_ARRAY_LITERAL && !is_record(*type) &&
+            init->data.array_literal.element_count != 1) {
+            fail(node, "'%s' is not an array or a struct", name);
             return false;
         }
         return true;
     }
 
-    int length = 0;
-    if (init && init->type == AST_ARRAY_LITERAL) {
-        length = init->data.array_literal.element_count;
-    } else if (init && init->type == AST_STRING_LITERAL && is_char(*type)) {
-        char *bytes = strdup(init->data.string.value);
-        length = codegen_decode_string(init->data.string.value, bytes) + 1;
-        free(bytes);
-    } else if (init) {
+    type->array = node->array_size ? node->array_size : -1;
+    if (init && init->type != AST_ARRAY_LITERAL && !is_string_for(*type, init)) {
         fail(node, "Array '%s' needs a list or string initializer", name);
         return false;
     }
-    type->array = node->array_size ? node->array_size : length;
+    if (type->array < 0) {
+        InitList list = {0};
+        type->array = init ? list_initializer(cg, &list, *type, init) : 0;
+        free(list.items);
+    }
     if (type->array <= 0) {
         fail(node, "Array '%s' has no size", name);
-        return false;
-    }
-    // A string may drop its terminator to fit, as in char s[3] = "abc".
-    int needed = init && init->type == AST_STRING_LITERAL ? length - 1 : length;
-    if (needed > type->array) {
-        fail(node, "Too many initializers for '%s'", name);
         return false;
     }
     return true;
@@ -968,9 +1833,9 @@ static void gen_local(CodeGenerator *cg, ASTNode *node) {
         fail(node, "Static local variable '%s' is not supported", node->data.var_decl.name);
         return;
     }
-    if (!declared_type(node, &type)) return;
+    if (!declared_type(cg, node, &type)) return;
 
-    int offset = add_local(cg, node->data.var_decl.name, type)->offset;
+    int offset = add_local(cg, node->data.var_decl.name, type, node->align)->offset;
     if (hs->local_count > 1) {
         // Reject a second declaration in the same scope.
         for (int i = hs->local_count - 2; i >= cg->scope_start; i--) {
@@ -982,75 +1847,21 @@ static void gen_local(CodeGenerator *cg, ASTNode *node) {
     }
     if (!init) return;
 
-    if (!type.array) {
-        CType from = gen_value(cg, init);
-        check_assignable(node, type, from, init);
-        push(cg);
-        emit_local_address(cg, offset);
-        // Swap so the address is in x1 / rcx and the value in x0 / rax.
-        if (IS_ARM(cg)) {
-            codegen_emit(cg, "    mov x1, x0");
-            codegen_emit(cg, "    ldr x0, [sp], #16");
-        } else {
-            codegen_emit(cg, "    movq %%rax, %%rcx");
-            codegen_emit(cg, "    movq (%%rsp), %%rax");
-            codegen_emit(cg, "    addq $16, %%rsp");
-        }
-        emit_store(cg, type);
+    if (init->type == AST_ARRAY_LITERAL && !type.array && !is_record(type)) {
+        init = init->data.array_literal.elements[0];    // int x = {1};
+    }
+    if (type.array || init->type == AST_ARRAY_LITERAL) {
+        gen_local_initializer(cg, type, init, offset);
         return;
     }
-
-    // Arrays: store each element; the ones without an initializer are zero.
-    CType element = type;
-    element.array = 0;
-    int size = scalar_size(element);
-    char *bytes = NULL;
-    int given;
-    if (init->type == AST_STRING_LITERAL) {
-        bytes = strdup(init->data.string.value);
-        given = codegen_decode_string(init->data.string.value, bytes);
+    CType from = gen_object(cg, init);
+    check_assignable(node, type, from, init);
+    emit_local_address_in(cg, offset, 1, "%rcx");
+    if (is_record(type)) {
+        type.unaligned = from.unaligned;
+        emit_copy(cg, type);
     } else {
-        given = init->data.array_literal.element_count;
-    }
-    for (int i = 0; i < given; i++) {
-        if (bytes) {
-            emit_const(cg, bytes[i]);
-        } else {
-            CType from = gen_value(cg, init->data.array_literal.elements[i]);
-            check_assignable(node, element, from, init->data.array_literal.elements[i]);
-        }
-        push(cg);
-        emit_local_address(cg, offset - i * size);
-        if (IS_ARM(cg)) {
-            codegen_emit(cg, "    mov x1, x0");
-            codegen_emit(cg, "    ldr x0, [sp], #16");
-        } else {
-            codegen_emit(cg, "    movq %%rax, %%rcx");
-            codegen_emit(cg, "    movq (%%rsp), %%rax");
-            codegen_emit(cg, "    addq $16, %%rsp");
-        }
-        emit_store(cg, element);
-    }
-    free(bytes);
-
-    if (given < type.array) {
-        // Clear the rest with a byte loop: x0 / rax = start, x1 / rcx = count.
-        int loop = new_label(cg);
-        emit_local_address(cg, offset - given * size);
-        long remaining = (long)(type.array - given) * size;
-        if (IS_ARM(cg)) arm_load_const(cg, 1, remaining);
-        else codegen_emit(cg, "    movq $%ld, %%rcx", remaining);
-        emit_label(cg, loop);
-        if (IS_ARM(cg)) {
-            codegen_emit(cg, "    strb wzr, [x0], #1");
-            codegen_emit(cg, "    subs x1, x1, #1");
-            codegen_emit(cg, "    b.ne %s%d", label_prefix(cg), loop);
-        } else {
-            codegen_emit(cg, "    movb $0, (%%rax)");
-            codegen_emit(cg, "    incq %%rax");
-            codegen_emit(cg, "    decq %%rcx");
-            codegen_emit(cg, "    jne %s%d", label_prefix(cg), loop);
-        }
+        emit_store(cg, type);
     }
 }
 
@@ -1064,6 +1875,33 @@ static bool enter_loop(CodeGenerator *cg, ASTNode *node, int break_label, int co
     hs->continue_labels[hs->loop_depth] = continue_label;
     hs->loop_depth++;
     return true;
+}
+
+/** Returns the struct at the address in x0 / rax. */
+static void gen_return_record(CodeGenerator *cg, bool unaligned) {
+    HostState *hs = cg->host;
+    CType type = hs->return_type;
+    type.unaligned = unaligned;
+    if (is_returned_in_memory(cg, type)) {
+        if (IS_ARM(cg)) {
+            emit_local_address_in(cg, hs->return_slot, 1, "");
+            codegen_emit(cg, "    ldr x1, [x1]");
+        } else {
+            codegen_emit(cg, "    movq -%d(%%rbp), %%rcx", hs->return_slot);
+        }
+        emit_copy(cg, type);        // x86-64 also returns the address, now in rax
+        return;
+    }
+    // Copy it first: reading whole registers could run past its end.
+    CType pair = {TYPE_LONG, 0, 2, NULL, false};
+    emit_local_address_in(cg, add_local(cg, "", pair, 8)->offset, 1, "%rcx");
+    emit_copy(cg, type);
+    if (IS_ARM(cg)) {
+        codegen_emit(cg, "    ldp x0, x1, [x0]");
+    } else {
+        codegen_emit(cg, "    movq 8(%%rax), %%rdx");
+        codegen_emit(cg, "    movq (%%rax), %%rax");
+    }
 }
 
 static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
@@ -1097,8 +1935,9 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
             ASTNode *value = node->data.return_stmt.expression;
             if (value) {
                 if (is_void(hs->return_type)) fail(node, "A void function cannot return a value");
-                CType from = gen_value(cg, value);
+                CType from = gen_object(cg, value);
                 check_assignable(node, hs->return_type, from, value);
+                if (is_record(hs->return_type)) gen_return_record(cg, from.unaligned);
                 emit_narrow(cg, hs->return_type);
             } else if (!is_void(hs->return_type)) {
                 fail(node, "This function must return a value");
@@ -1191,8 +2030,9 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
     const char *name = node->data.function_decl.name;
     int params = node->data.function_decl.parameter_count;
 
-    hs->return_type = make_type(node->data.function_decl.return_type, node->pointer_depth);
-    if (!is_supported(hs->return_type)) {
+    hs->return_type = node_type(node, node->data.function_decl.return_type);
+    if (!is_supported(hs->return_type) ||
+        (is_record(hs->return_type) && !hs->return_type.record->complete)) {
         fail(node, "The return type of '%s' is not supported", name);
         return;
     }
@@ -1200,6 +2040,11 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
         fail(node, "Defining a variadic function ('%s') is not supported", name);
         return;
     }
+    if (params > MAX_CALL_ARGS) {
+        fail(node, "'%s' has too many parameters", name);
+        return;
+    }
+    hs->in_function = true;
     hs->stack_size = hs->max_stack_size = 0;
     hs->loop_depth = 0;
     hs->return_label = new_label(cg);
@@ -1212,46 +2057,83 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
     cg->output_file = open_memstream(&body, &body_size);
     if (!cg->output_file) error_fatal("Out of memory in code generator");
 
-    int max_regs = IS_ARM(cg) ? 8 : 6, cursor = 0;
+    CType types[MAX_CALL_ARGS];
     for (int i = 0; i < params; i++) {
         ASTNode *param = node->data.function_decl.parameters[i];
-        CType type = param_type(param);
+        types[i] = param_type(param);
         if (!param->data.parameter.name) {
             fail(node, "Parameter %d of '%s' has no name", i + 1, name);
-            continue;
-        }
-        if (!is_supported(type) || is_void(type)) {
+        } else if (!is_supported(types[i]) || is_void(types[i]) ||
+                   (is_record(types[i]) && !types[i].record->complete)) {
             fail(node, "The type of parameter '%s' is not supported", param->data.parameter.name);
+        } else {
+            for (int j = 0; j < i; j++) {
+                const char *other = node->data.function_decl.parameters[j]->data.parameter.name;
+                if (other && strcmp(other, param->data.parameter.name) == 0) {
+                    fail(node, "Parameter '%s' is declared twice", other);
+                }
+            }
             continue;
         }
-        if (find_variable(hs->locals, hs->local_count, param->data.parameter.name)) {
-            fail(node, "Parameter '%s' is declared twice", param->data.parameter.name);
-            continue;
+        types[i] = make_type(TYPE_INT, 0);
+    }
+
+    const CType address = make_type(TYPE_VOID, 1);
+    bool in_memory = is_returned_in_memory(cg, hs->return_type);
+    if (in_memory) {
+        hs->return_slot = add_local(cg, "", address, 8)->offset;
+        emit_local_address_in(cg, hs->return_slot, 9, "%rax");
+        EMIT(cg, "str x8, [x9]", "movq %rdi, (%rax)");
+    }
+    ArgPlace places[MAX_CALL_ARGS];
+    int offsets[MAX_CALL_ARGS], slots[MAX_CALL_ARGS];
+    place_arguments(cg, node, types, params, params, in_memory && !IS_ARM(cg), places);
+
+    // First save every register, as copying a struct needs some of them.
+    for (int i = 0; i < params; i++) {
+        const char *param = node->data.function_decl.parameters[i]->data.parameter.name;
+        CType type = types[i];
+        offsets[i] = add_local(cg, param ? param : "", type, 0)->offset;
+        slots[i] = offsets[i];
+        if (places[i].reg < 0) continue;
+        if (places[i].by_address) {
+            type = address;
+            slots[i] = add_local(cg, "", address, 8)->offset;
         }
-        int offset = add_local(cg, param->data.parameter.name, type)->offset;
-        if (i < max_regs) {
-            // A parameter's slot is always within reach of an immediate offset.
-            int size = scalar_size(type);
+        int units = is_record(type) ? (scalar_size(type) + 7) / 8 : 1;
+        int size = is_record(type) ? 8 : scalar_size(type);
+        for (int unit = 0; unit < units; unit++) {
+            int reg = places[i].reg + unit, offset = slots[i] - unit * 8;
             if (IS_ARM(cg)) {
-                codegen_emit(cg, "    sub x9, x29, #%d", offset);
-                codegen_emit(cg, "    %s %s%d, [x9]", size == 1 ? "strb" : size == 2 ? "strh" : "str", size == 8 ? "x" : "w", i);
+                emit_local_address_in(cg, offset, 9, "");
+                codegen_emit(cg, "    %s %s%d, [x9]", size == 1 ? "strb" : size == 2 ? "strh" : "str",
+                             size == 8 ? "x" : "w", reg);
             } else {
                 static const char *regs32[] = {"%edi", "%esi", "%edx", "%ecx", "%r8d", "%r9d"};
                 static const char *regs16[] = {"%di", "%si", "%dx", "%cx", "%r8w", "%r9w"};
                 static const char *regs8[] = {"%dil", "%sil", "%dl", "%cl", "%r8b", "%r9b"};
-                codegen_emit(cg, "    %s %s, -%d(%%rbp)", size == 1 ? "movb" : size == 2 ? "movw" : size == 4 ? "movl" : "movq",
-                             size == 1 ? regs8[i] : size == 2 ? regs16[i] : size == 4 ? regs32[i] : x86_regs[i], offset);
+                codegen_emit(cg, "    %s %s, -%d(%%rbp)",
+                             size == 1 ? "movb" : size == 2 ? "movw" : size == 4 ? "movl" : "movq",
+                             size == 1 ? regs8[reg] : size == 2 ? regs16[reg] :
+                             size == 4 ? regs32[reg] : x86_regs[reg], offset);
             }
+        }
+    }
+    for (int i = 0; i < params; i++) {
+        CType type = types[i];
+        if (places[i].reg >= 0 && !places[i].by_address) continue;
+        if (places[i].reg >= 0) {
+            emit_local_address(cg, slots[i]);
         } else {
             // The caller's stack arguments start above the saved fp and return address.
-            int from = 16 + stack_arg_offset(cg, type, false, &cursor);
-            if (IS_ARM(cg)) codegen_emit(cg, "    add x0, x29, #%d", from);
-            else codegen_emit(cg, "    leaq %d(%%rbp), %%rax", from);
-            emit_load(cg, type);
-            if (IS_ARM(cg)) codegen_emit(cg, "    sub x1, x29, #%d", offset);
-            else codegen_emit(cg, "    leaq -%d(%%rbp), %%rcx", offset);
-            emit_store(cg, type);
+            EMIT(cg, "mov x0, x29", "movq %rbp, %rax");
+            emit_add_offset(cg, 16 + places[i].offset);
         }
+        if (places[i].by_address) emit_load(cg, address);
+        else if (!is_record(type)) emit_load(cg, type);
+        emit_local_address_in(cg, offsets[i], 1, "%rcx");
+        if (is_record(type)) emit_copy(cg, type);
+        else emit_store(cg, type);
     }
 
     ASTNode *block = node->data.function_decl.body;
@@ -1259,12 +2141,14 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
         gen_stmt(cg, block->data.compound_stmt.statements[i]);
     }
     leave_scope(hs, 0, 0);
+    hs->in_function = false;
     fclose(cg->output_file);
     cg->output_file = output;
 
     int frame = (hs->max_stack_size + 15) & ~15;
     codegen_emit(cg, "");
     if (!node->is_static) codegen_emit(cg, ".globl %s%s", sym_prefix(cg), name);
+    if (node->is_weak) codegen_emit(cg, "%s %s%s", IS_MACOS(cg) ? ".weak_definition" : ".weak", sym_prefix(cg), name);
     codegen_emit(cg, ".p2align %d", IS_ARM(cg) ? 2 : 4);
     if (!IS_MACOS(cg)) codegen_emit(cg, ".type %s, %%function", name);
     codegen_emit(cg, "%s%s:", sym_prefix(cg), name);
@@ -1302,99 +2186,94 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
 // Data
 // ---------------------------------------------------------------------------
 
-/** Converts a constant to an integer type. */
-static long convert_const(CodeGenerator *cg, long value, DataType type) {
-    int shift = 64 - 8 * data_type_size(type);
-    uint64_t bits = (uint64_t)value << shift;
-    return is_unsigned(cg, make_type(type, 0)) ? (long)(bits >> shift) : (long)((int64_t)bits >> shift);
-}
-
-/** Evaluates an integer constant expression for a global's initializer. */
-static bool const_value(CodeGenerator *cg, ASTNode *node, long *value, DataType *type) {
-    long a, b, result;
-    DataType left, right;
-    if (!node) return false;
-    if (node->type == AST_NUMBER_LITERAL) {
-        *value = node->data.number.value;
-        *type = node->data.number.type;
-        return true;
-    }
-    if (node->type == AST_CAST_EXPR && !node->pointer_depth &&
-        data_type_size(node->data.cast_expr.target_type) &&
-        const_value(cg, node->data.cast_expr.operand, &a, &left)) {
-        *type = node->data.cast_expr.target_type;
-        *value = convert_const(cg, a, *type);
-        return true;
-    }
-    if (node->type == AST_UNARY_OP && const_value(cg, node->data.unary_expr.operand, &a, &left)) {
-        *type = promote(left);
-        switch (node->data.unary_expr.operator) {
-            case TOKEN_MINUS:       result = (long)(0 - (uint64_t)a); break;
-            case TOKEN_NOT:         result = !a; *type = TYPE_INT; break;
-            case TOKEN_BITWISE_NOT: result = ~a; break;
-            default: return false;
-        }
-        *value = convert_const(cg, result, *type);
-        return true;
-    }
-    if (node->type != AST_BINARY_OP ||
-        !const_value(cg, node->data.binary_expr.left, &a, &left) ||
-        !const_value(cg, node->data.binary_expr.right, &b, &right)) {
-        return false;
-    }
-
-    TokenType op = node->data.binary_expr.operator;
-    if (op == TOKEN_LEFT_SHIFT || op == TOKEN_RIGHT_SHIFT) {
-        *type = promote(left);
-        if (b < 0 || b >= 8 * data_type_size(*type)) return false;
-        if (op == TOKEN_LEFT_SHIFT) result = (long)((uint64_t)a << b);
-        else result = *type == TYPE_UNSIGNED_LONG ? (long)((uint64_t)a >> b) : a >> b;
-        *value = convert_const(cg, result, *type);
-        return true;
-    }
-
-    *type = common_type(left, right);
-    a = convert_const(cg, a, *type);
-    b = convert_const(cg, b, *type);
-    uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
-    switch (op) {
-        case TOKEN_PLUS:        result = (long)(ua + ub); break;
-        case TOKEN_MINUS:       result = (long)(ua - ub); break;
-        case TOKEN_MULTIPLY:    result = (long)(ua * ub); break;
-        case TOKEN_AMPERSAND:   result = a & b; break;
-        case TOKEN_PIPE:        result = a | b; break;
-        case TOKEN_BITWISE_XOR: result = a ^ b; break;
-        case TOKEN_DIVIDE:
-        case TOKEN_MODULO:
-            if (!b) return false;
-            if (*type == TYPE_UNSIGNED_LONG) result = (long)(op == TOKEN_DIVIDE ? ua / ub : ua % ub);
-            else if (b == -1) result = op == TOKEN_DIVIDE ? (long)(0 - ua) : 0;    // LONG_MIN / -1 traps
-            else result = op == TOKEN_DIVIDE ? a / b : a % b;
-            break;
-        default: return false;
-    }
-    *value = convert_const(cg, result, *type);
-    return true;
-}
-
 static void emit_bytes(CodeGenerator *cg, const char *bytes, int count) {
     for (int i = 0; i < count; i++) {
         codegen_emit(cg, "    .byte %d", (unsigned char)bytes[i]);
     }
 }
 
+/** Finds which part of which global an lvalue with a constant address is. */
+static bool const_lvalue(CodeGenerator *cg, ASTNode *node, const char **symbol, long *offset, CType *type) {
+    HostState *hs = cg->host;
+    if (node->type == AST_IDENTIFIER) {
+        Variable *var = find_variable(hs->globals, hs->global_count, node->data.identifier.name);
+        if (!var) return false;
+        *symbol = var->name;
+        *offset = 0;
+        *type = var->type;
+        return true;
+    }
+    if (node->type == AST_MEMBER_ACCESS && node->data.binary_expr.operator == TOKEN_DOT) {
+        if (!const_lvalue(cg, node->data.binary_expr.left, symbol, offset, type) || !is_record(*type)) return false;
+        RecordField *field = find_field(type->record, node->data.binary_expr.right->data.identifier.name, offset);
+        if (field) *type = field_type(field);
+        return field != NULL;
+    }
+    long index;
+    DataType index_type;
+    if (node->type == AST_ARRAY_ACCESS &&
+        const_lvalue(cg, node->data.array_access.array_expr, symbol, offset, type) && type->array &&
+        const_value(cg, codegen_char_is_unsigned(cg->target), node->data.array_access.index_expr,
+                    &index, &index_type)) {
+        type->array = 0;
+        *offset += index * scalar_size(*type);
+        return true;
+    }
+    return false;
+}
+
+/** Evaluates a pointer to a global, such as &table[2] or the name of an array. */
+static bool const_address(CodeGenerator *cg, ASTNode *node, const char **symbol, long *offset, CType *type) {
+    if (node->type == AST_ADDRESS_OF) {
+        if (!const_lvalue(cg, node->data.address_of.operand, symbol, offset, type) || type->array) return false;
+        type->ptr++;
+        return true;
+    }
+    if (node->type == AST_CAST_EXPR && node->pointer_depth) {
+        if (!const_address(cg, node->data.cast_expr.operand, symbol, offset, type)) return false;
+        *type = node_type(node, node->data.cast_expr.target_type);
+        return true;
+    }
+    long count;
+    DataType count_type;
+    if (node->type == AST_BINARY_OP &&
+        (node->data.binary_expr.operator == TOKEN_PLUS || node->data.binary_expr.operator == TOKEN_MINUS)) {
+        if (!const_address(cg, node->data.binary_expr.left, symbol, offset, type) ||
+            !const_value(cg, codegen_char_is_unsigned(cg->target), node->data.binary_expr.right,
+                         &count, &count_type)) return false;
+        if (node->data.binary_expr.operator == TOKEN_MINUS) count = -count;
+        *offset += count * pointee_size(*type);
+        return true;
+    }
+    if (!const_lvalue(cg, node, symbol, offset, type) || !type->array) return false;
+    *type = decay(*type);
+    return true;
+}
+
 static void emit_global_value(CodeGenerator *cg, ASTNode *node, CType type, ASTNode *init) {
     HostState *hs = cg->host;
+    bool char_unsigned = codegen_char_is_unsigned(cg->target);
     long value;
     DataType value_type;
+    const char *symbol;
+    CType pointer;
+    ASTNode *number = init;
+    if (type.ptr && init->type == AST_CAST_EXPR && init->pointer_depth) {
+        number = init->data.cast_expr.operand;      // (char *)0x1000
+    }
+
     if (init->type == AST_STRING_LITERAL && type.ptr == 1 && data_type_size(type.base) == 1) {
         hs->strings = grow(hs->strings, hs->string_count, &hs->string_cap, sizeof(char *));
         hs->strings[hs->string_count] = strdup(init->data.string.value);
         codegen_emit(cg, "    .quad %sstr%d", label_prefix(cg), hs->string_count++);
-    } else if (const_value(cg, init, &value, &value_type) && (!type.ptr || value == 0)) {
+    } else if (is_supported(type) && !is_record(type) &&
+               const_value(cg, char_unsigned, number, &value, &value_type) &&
+               (!type.ptr || value == 0 || number != init)) {
         static const char *directives[] = {".byte", ".short", ".long", ".quad"};
-        if (!type.ptr) value = convert_const(cg, value, type.base);
+        if (!type.ptr) value = convert_const(char_unsigned, value, type.base);
         codegen_emit(cg, "    %s %ld", directives[size_shift(scalar_size(type))], value);
+    } else if (type.ptr && const_address(cg, init, &symbol, &value, &pointer)) {
+        codegen_emit(cg, "    .quad %s%s + %ld", sym_prefix(cg), symbol, value);
     } else {
         fail(node, "The initializer of global '%s' is not a constant kcc can evaluate",
              node->data.var_decl.name);
@@ -1404,32 +2283,46 @@ static void emit_global_value(CodeGenerator *cg, ASTNode *node, CType type, ASTN
 static void gen_global(CodeGenerator *cg, ASTNode *node, CType type) {
     ASTNode *init = node->data.var_decl.initializer;
     const char *name = node->data.var_decl.name;
-    int size = scalar_size(type);
+    int align = node->align > type_align(type) ? node->align : type_align(type);
+    if (align < 8) align = 8;
+    bool in_bss = !init && !IS_MACOS(cg);       // takes no space in the file
 
     codegen_emit(cg, "");
+    if (in_bss) codegen_emit(cg, ".bss");
     if (!node->is_static) codegen_emit(cg, ".globl %s%s", sym_prefix(cg), name);
-    codegen_emit(cg, ".p2align 3");
+    if (node->is_weak) codegen_emit(cg, "%s %s%s", IS_MACOS(cg) ? ".weak_definition" : ".weak", sym_prefix(cg), name);
+    codegen_emit(cg, ".p2align %d", size_shift(align));
     codegen_emit(cg, "%s%s:", sym_prefix(cg), name);
 
-    int given = 0;
-    if (init && init->type == AST_ARRAY_LITERAL) {
-        CType element = type;
-        element.array = 0;
-        given = init->data.array_literal.element_count;
-        for (int i = 0; i < given; i++) {
-            emit_global_value(cg, node, element, init->data.array_literal.elements[i]);
-        }
-    } else if (init && type.array) {
-        char *bytes = strdup(init->data.string.value);
-        given = codegen_decode_string(init->data.string.value, bytes);
-        emit_bytes(cg, bytes, given);
-        free(bytes);
-    } else if (init) {
-        emit_global_value(cg, node, type, init);
-        given = 1;
+    InitList list = {0};
+    if (init) list_initializer(cg, &list, type, init);
+    // Designators can give the values in any order; the file needs them sorted.
+    for (int i = 1; i < list.count; i++) {
+        InitItem item = list.items[i];
+        int j = i;
+        for (; j > 0 && list.items[j - 1].offset > item.offset; j--) list.items[j] = list.items[j - 1];
+        list.items[j] = item;
     }
-    long remaining = (long)((type.array ? type.array : 1) - given) * size;
-    if (remaining > 0) codegen_emit(cg, "    .zero %ld", remaining);
+    long at = 0;
+    for (int i = 0; i < list.count; i++) {
+        InitItem *item = &list.items[i];
+        if (item->offset > at) codegen_emit(cg, "    .zero %ld", item->offset - at);
+        at = item->offset;
+        if (item->type.array) {
+            char *bytes = strdup(item->value->data.string.value);
+            int length = codegen_decode_string(item->value->data.string.value, bytes);
+            if (length > item->type.array) length = item->type.array;
+            emit_bytes(cg, bytes, length);
+            free(bytes);
+            at += length;
+        } else {
+            emit_global_value(cg, node, item->type, item->value);
+            at += scalar_size(item->type);
+        }
+    }
+    free(list.items);
+    if (object_size(type) > at) codegen_emit(cg, "    .zero %ld", object_size(type) - at);
+    if (in_bss) codegen_emit(cg, ".data");
 }
 
 /**
@@ -1512,7 +2405,7 @@ bool codegen_generate(CodeGenerator *cg, ASTNode *ast) {
             hs->functions[hs->function_count++] = decl;
         } else if (decl->type == AST_VAR_DECL || decl->type == AST_VARIABLE_DECLARATION) {
             CType type;
-            if (!declared_type(decl, &type)) continue;
+            if (!declared_type(cg, decl, &type)) continue;
             if (find_variable(hs->globals, hs->global_count, decl->data.var_decl.name)) {
                 fail(decl, "Global '%s' is declared twice", decl->data.var_decl.name);
                 continue;

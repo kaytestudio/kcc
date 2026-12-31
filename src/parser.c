@@ -12,6 +12,8 @@ ASTNode *parser_parse_primary_expression_with_arrays(Parser *parser);
 static ASTNode *parser_create_assignment(ASTNode *target, TokenType op, ASTNode *value, bool is_postfix);
 
 static void parser_skip_member(Parser *parser);
+static ASTNode *parser_parse_postfix(Parser *parser, ASTNode *primary);
+static ASTNode *parser_parse_conditional_expression(Parser *parser);
 
 // Words that are C keywords but that kcc does not handle yet. Without this
 // check they would be read as ordinary names.
@@ -47,8 +49,15 @@ static int parser_parse_stars(Parser *parser) {
 typedef struct {
     DataType base;
     int depth;
-    int array;      // element count, 0 when it is not an array
+    int array;      // element count, 0 when it is not an array, -1 for []
+    RecordType *record;
 } TypeSpec;
+
+typedef struct {
+    bool packed;
+    bool weak;
+    int align;
+} Attributes;
 
 typedef struct TypeName {
     char *name;
@@ -69,18 +78,7 @@ static bool parser_is_typedef_name(Parser *parser, Token token) {
     return found && found->is_type;
 }
 
-static void parser_add_name(Parser *parser, const char *name, TypeSpec type, bool is_type) {
-    TypeName *found = parser_find_name(parser, name);
-    if (found && found - parser->type_names >= parser->type_scope_start &&
-        (is_type || found->is_type)) {
-        // C allows repeating a typedef as long as it stays the same
-        if (!is_type || !found->is_type || found->type.base != type.base ||
-            found->type.depth != type.depth || found->type.array != type.array) {
-            error_syntax(parser->current_token.line, parser->current_token.column,
-                         "'%s' is already declared in this scope", name);
-        }
-        return;
-    }
+static void parser_push_name(Parser *parser, const char *name, TypeSpec type, bool is_type) {
     if (parser->type_name_count == parser->type_name_capacity) {
         parser->type_name_capacity = parser->type_name_capacity * 2 + 32;
         parser->type_names = realloc(parser->type_names,
@@ -93,10 +91,26 @@ static void parser_add_name(Parser *parser, const char *name, TypeSpec type, boo
     entry->is_type = is_type;
 }
 
+static void parser_add_name(Parser *parser, const char *name, TypeSpec type, bool is_type) {
+    TypeName *found = parser_find_name(parser, name);
+    if (found && found - parser->type_names >= parser->type_scope_start &&
+        (is_type || found->is_type)) {
+        // C allows repeating a typedef as long as it stays the same
+        if (!is_type || !found->is_type || found->type.base != type.base ||
+            found->type.depth != type.depth || found->type.array != type.array ||
+            found->type.record != type.record) {
+            error_syntax(parser->current_token.line, parser->current_token.column,
+                         "'%s' is already declared in this scope", name);
+        }
+        return;
+    }
+    parser_push_name(parser, name, type, is_type);
+}
+
 // Notes a new variable or parameter if its name was a type's until now
 static void parser_hide_type(Parser *parser, const char *name) {
     TypeName *found = parser_find_name(parser, name);
-    if (found && found->is_type) parser_add_name(parser, name, (TypeSpec){TYPE_UNKNOWN, 0, 0}, false);
+    if (found && found->is_type) parser_add_name(parser, name, (TypeSpec){TYPE_UNKNOWN, 0, 0, NULL}, false);
 }
 
 typedef struct {
@@ -129,7 +143,7 @@ static void parser_add_standard_types(Parser *parser) {
         {"ptrdiff_t", TYPE_LONG},
     };
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
-        parser_add_name(parser, types[i].name, (TypeSpec){types[i].type, 0, 0}, true);
+        parser_add_name(parser, types[i].name, (TypeSpec){types[i].type, 0, 0, NULL}, true);
     }
     parser->type_scope_start = parser->type_name_count;
 }
@@ -137,16 +151,282 @@ static void parser_add_standard_types(Parser *parser) {
 // True if the token can start a type: a keyword, a qualifier or a typedef name
 static bool parser_starts_type(Parser *parser, Token token) {
     return parser_is_type_specifier(token.type) || parser_is_type_qualifier(token.type) ||
+           token.type == TOKEN_STRUCT || token.type == TOKEN_UNION ||
            parser_is_typedef_name(parser, token);
 }
 
+// Parses an expression that must be an integer constant
+static bool parser_parse_constant(Parser *parser, long *value) {
+    int line = parser->current_token.line, column = parser->current_token.column;
+    ASTNode *node = parser_parse_conditional_expression(parser);
+    bool known = node && codegen_const_value(node, parser->lexer->char_unsigned, value);
+    if (node && !known) error_syntax(line, column, "Expected a constant that kcc can evaluate");
+    ast_destroy(node);
+    return known;
+}
+
+// Parses any __attribute__((...)). The ones that only advise the compiler are
+// ignored; one that would change the program and isn't supported is an error.
+static void parser_parse_attributes(Parser *parser, Attributes *attributes) {
+    static const char *ignored[] = {
+        "format", "unused", "used", "noreturn", "always_inline", "noinline", "const", "pure",
+        "nonnull", "warn_unused_result", "cold", "hot", "deprecated", "malloc", "returns_nonnull",
+        "fallthrough", "may_alias", NULL
+    };
+    while (parser_match(parser, TOKEN_IDENTIFIER) &&
+           (strcmp(parser->current_token.value, "__attribute__") == 0 ||
+            strcmp(parser->current_token.value, "__attribute") == 0)) {
+        parser_advance(parser);
+        parser_expect(parser, TOKEN_LPAREN);
+        parser_expect(parser, TOKEN_LPAREN);
+        while (!parser_match(parser, TOKEN_RPAREN) && !parser_match(parser, TOKEN_EOF)) {
+            int line = parser->current_token.line, column = parser->current_token.column;
+            char name[64];
+            snprintf(name, sizeof(name), "%s",
+                     parser->current_token.value ? parser->current_token.value : "");
+            size_t length = strlen(name);
+            if (length > 4 && strncmp(name, "__", 2) == 0 && strcmp(name + length - 2, "__") == 0) {
+                memmove(name, name + 2, length - 4);
+                name[length - 4] = '\0';
+            }
+            parser_advance(parser);
+
+            bool is_ignored = false;
+            for (int i = 0; ignored[i]; i++) {
+                if (strcmp(name, ignored[i]) == 0) is_ignored = true;
+            }
+            if (strcmp(name, "packed") == 0) {
+                attributes->packed = true;
+            } else if (strcmp(name, "weak") == 0) {
+                attributes->weak = true;
+            } else if (strcmp(name, "aligned") == 0) {
+                long align = 16;
+                if (parser_match(parser, TOKEN_LPAREN)) {
+                    parser_advance(parser);
+                    parser_parse_constant(parser, &align);
+                    parser_expect(parser, TOKEN_RPAREN);
+                }
+                if (align < 1 || align > 65536 || (align & (align - 1))) {
+                    error_syntax(line, column, "An alignment must be a power of two, up to 65536");
+                } else if (align > attributes->align) {
+                    attributes->align = (int)align;
+                }
+            } else if (!is_ignored) {
+                error_syntax(line, column, "The attribute '%s' is not supported", name);
+            }
+            if (parser_match(parser, TOKEN_LPAREN)) {
+                int depth = 0;
+                do {
+                    if (parser_match(parser, TOKEN_LPAREN)) depth++;
+                    if (parser_match(parser, TOKEN_RPAREN)) depth--;
+                    parser_advance(parser);
+                } while (depth > 0 && !parser_match(parser, TOKEN_EOF));
+            }
+            if (!parser_match(parser, TOKEN_COMMA)) break;
+            parser_advance(parser);
+        }
+        parser_expect(parser, TOKEN_RPAREN);
+        parser_expect(parser, TOKEN_RPAREN);
+    }
+}
+
+// Size and alignment of a type; the size is 0 if it isn't known
+static long type_spec_size(TypeSpec type) {
+    if (type.array < 0) return 0;
+    long size = type.depth || type.base == TYPE_FUNCTION_POINTER ? 8 :
+                type.record ? type.record->size : data_type_size(type.base);
+    return type.array ? size * type.array : size;
+}
+
+static int type_spec_align(TypeSpec type) {
+    if (!type.depth && type.record) return type.record->align;
+    type.array = 0;
+    long size = type_spec_size(type);
+    return size ? (int)size : 1;
+}
+
+// Works out where each member goes. Attributes can follow the last member, so
+// this has to wait until the whole type has been read.
+static void parser_lay_out_record(RecordType *record, Attributes attributes) {
+    long offset = 0, size = 0;
+    int align = 1;
+    for (int i = 0; i < record->field_count; i++) {
+        RecordField *field = &record->fields[i];
+        TypeSpec type = {field->base, field->depth, field->array, field->record};
+        int field_align = attributes.packed ? 1 : type_spec_align(type);
+        if (field->align > field_align) field_align = field->align;
+        if (field_align > align) align = field_align;
+        offset = record->is_union ? 0 : (offset + field_align - 1) / field_align * field_align;
+        field->offset = offset;
+        offset += type_spec_size(type);
+        if (offset > size) size = offset;
+    }
+    if (attributes.align > align) align = attributes.align;
+    record->align = align;
+    record->size = (size + align - 1) / align * align;
+    record->complete = true;
+}
+
+static RecordField *parser_find_field(RecordType *record, const char *name) {
+    for (int i = 0; i < record->field_count; i++) {
+        RecordField *field = &record->fields[i];
+        if (field->name ? strcmp(field->name, name) == 0
+                        : parser_find_field(field->record, name) != NULL) {
+            return field;
+        }
+    }
+    return NULL;
+}
+
+static TypeSpec parser_parse_base_type(Parser *parser);
+// Finds a member of the first record that the second one also has
+static const char *parser_shared_member(RecordType *record, RecordType *added) {
+    for (int i = 0; i < added->field_count; i++) {
+        RecordField *field = &added->fields[i];
+        const char *shared = !field->name ? parser_shared_member(record, field->record) :
+                             parser_find_field(record, field->name) ? field->name : NULL;
+        if (shared) return shared;
+    }
+    return NULL;
+}
+
+static TypeSpec parser_parse_typedef_declarator(Parser *parser, TypeSpec base, char **name);
+
+// Parses the members between '{' and '}'
+static void parser_parse_members(Parser *parser, RecordType *record) {
+    parser_expect(parser, TOKEN_LBRACE);
+    while (!parser_match(parser, TOKEN_RBRACE) && !parser_match(parser, TOKEN_EOF)) {
+        int line = parser->current_token.line, column = parser->current_token.column;
+        if (!parser_starts_type(parser, parser->current_token)) {
+            if (!parser_reject_reserved(parser)) {
+                error_syntax(line, column, "Expected the type of a member");
+            }
+            parser_skip_member(parser);
+            continue;
+        }
+        parser_parse_type_qualifiers(parser);
+        TypeSpec base = parser_parse_base_type(parser);
+        parser_parse_type_qualifiers(parser);
+
+        bool anonymous = parser_match(parser, TOKEN_SEMICOLON);
+        if (anonymous && (!base.record || base.record->tag)) {
+            error_syntax(line, column, "This member has no name");
+            parser_advance(parser);
+            continue;
+        }
+        while (true) {
+            char *name = NULL;
+            TypeSpec type = base;
+            Attributes attributes = {0};
+            if (!anonymous) {
+                type = parser_parse_typedef_declarator(parser, base, &name);
+                if (!name) break;
+                parser_parse_attributes(parser, &attributes);
+            }
+            if (parser_match(parser, TOKEN_COLON)) {
+                error_syntax(line, column, "Bit-fields are not supported");
+            } else if (record->field_count && record->fields[record->field_count - 1].array < 0) {
+                error_syntax(line, column, "Only the last member can be an array without a size");
+            } else if (type.array >= 0 && !type_spec_size(type)) {
+                error_syntax(line, column, "The type of '%s' is not complete or not supported",
+                             name ? name : "this member");
+            } else {
+                const char *shared = !name ? parser_shared_member(record, type.record) :
+                                     parser_find_field(record, name) ? name : NULL;
+                if (shared) error_syntax(line, column, "There is already a member called '%s'", shared);
+            }
+            record->fields = realloc(record->fields,
+                                     (size_t)(record->field_count + 1) * sizeof(RecordField));
+            if (!record->fields) error_fatal("Memory allocation failed");
+            record->fields[record->field_count++] = (RecordField){
+                name, type.base, type.depth, type.array, type.record,
+                attributes.packed && !attributes.align ? 0 : attributes.align, 0};
+            if (anonymous || !parser_match(parser, TOKEN_COMMA)) break;
+            parser_advance(parser);
+        }
+        if (parser_match(parser, TOKEN_SEMICOLON)) {
+            parser_advance(parser);
+        } else {
+            error_syntax(parser->current_token.line, parser->current_token.column,
+                         "Expected ';' after a member");
+            parser_skip_member(parser);
+        }
+    }
+    parser_expect(parser, TOKEN_RBRACE);
+    if (record->field_count == 0) {
+        error_syntax(parser->current_token.line, parser->current_token.column,
+                     "A struct or union needs at least one member");
+    }
+}
+
+// Parses "struct tag", "struct { ... }" and the same for union. Tags are kept
+// with the typedef names, spelled so that they can't be mistaken for one.
+static TypeSpec parser_parse_record(Parser *parser) {
+    bool is_union = parser_match(parser, TOKEN_UNION);
+    int line = parser->current_token.line, column = parser->current_token.column;
+    TypeSpec type = {is_union ? TYPE_UNION : TYPE_STRUCT, 0, 0, NULL};
+    Attributes attributes = {0};
+    parser_advance(parser);
+    parser_parse_attributes(parser, &attributes);
+
+    char tag[300] = "";
+    if (parser_match(parser, TOKEN_IDENTIFIER)) {
+        snprintf(tag, sizeof(tag), "struct %s", parser->current_token.value);
+        parser_advance(parser);
+        TypeName *found = parser_find_name(parser, tag);
+        // A definition, or "struct tag;", belongs to the innermost scope
+        bool here = found && found - parser->type_names >= parser->type_scope_start;
+        if (found && (here || !(parser_match(parser, TOKEN_LBRACE) ||
+                                parser_match(parser, TOKEN_SEMICOLON)))) {
+            type.record = found->type.record;
+            if (type.record->is_union != is_union) {
+                error_syntax(line, column, "'%s' is used as both a struct and a union", tag + 7);
+            }
+        }
+    } else if (!parser_match(parser, TOKEN_LBRACE)) {
+        error_syntax(line, column, "Expected a name or '{' after %s", is_union ? "union" : "struct");
+    }
+
+    if (!type.record) {
+        type.record = calloc(1, sizeof(RecordType));
+        if (!type.record) error_fatal("Memory allocation failed");
+        type.record->is_union = is_union;
+        type.record->align = 1;
+        type.record->next = parser->records;
+        parser->records = type.record;
+        if (tag[0]) {
+            type.record->tag = strdup(tag + 7);
+            parser_push_name(parser, tag, type, false);
+        }
+    }
+
+    if (parser_match(parser, TOKEN_LBRACE)) {
+        RecordType *record = type.record;
+        if (record->complete) {
+            error_syntax(line, column, "'%s' is defined twice", tag + 7);
+            // Read the members into a type nothing refers to
+            record = calloc(1, sizeof(RecordType));
+            if (!record) error_fatal("Memory allocation failed");
+            record->next = parser->records;
+            parser->records = record;
+        }
+        parser_parse_members(parser, record);
+        parser_parse_attributes(parser, &attributes);
+        parser_lay_out_record(record, attributes);
+    }
+    return type;
+}
+
 static TypeSpec parser_parse_base_type(Parser *parser) {
+    if (parser_match(parser, TOKEN_STRUCT) || parser_match(parser, TOKEN_UNION)) {
+        return parser_parse_record(parser);
+    }
     if (parser_is_typedef_name(parser, parser->current_token)) {
         TypeSpec type = parser_find_name(parser, parser->current_token.value)->type;
         parser_advance(parser);
         return type;
     }
-    TypeSpec type = {parser_parse_type_specifier(parser), 0, 0};
+    TypeSpec type = {parser_parse_type_specifier(parser), 0, 0, NULL};
     return type;
 }
 
@@ -160,26 +440,77 @@ static void parser_add_stars(Parser *parser, TypeSpec *type, int stars) {
     type->depth += stars;
 }
 
-// Parses "[size]", and returns 0 for "[]"
+// Parses "[size]", and returns -1 for "[]"
 static int parser_parse_array_size(Parser *parser) {
-    int line = parser->current_token.line, column = parser->current_token.column, count = 0;
+    int line = parser->current_token.line, column = parser->current_token.column;
+    long count = -1;
     parser_expect(parser, TOKEN_LBRACKET);
     if (!parser_match(parser, TOKEN_RBRACKET)) {
-        ASTNode *size = parser_parse_expression(parser);
-        if (size && size->type == AST_NUMBER_LITERAL && size->data.number.value > 0 &&
-            size->data.number.value <= INT_MAX) {
-            count = (int)size->data.number.value;
-        } else {
+        if (!parser_parse_constant(parser, &count)) {
+            count = 1;      // already reported
+        } else if (count <= 0 || count > INT_MAX) {
             error_syntax(line, column, "The size of an array must be a positive number");
+            count = 1;
         }
-        ast_destroy(size);
     }
     parser_expect(parser, TOKEN_RBRACKET);
     if (parser_match(parser, TOKEN_LBRACKET)) {
         error_syntax(parser->current_token.line, parser->current_token.column,
                      "Multi-dimensional arrays are not supported");
+        while (parser_match(parser, TOKEN_LBRACKET)) {
+            while (!parser_match(parser, TOKEN_RBRACKET) && !parser_match(parser, TOKEN_EOF)) {
+                parser_advance(parser);
+            }
+            parser_expect(parser, TOKEN_RBRACKET);
+        }
     }
-    return count;
+    return (int)count;
+}
+
+// Parses the part of a typedef or a member after its base type: stars, the
+// name, and what makes it an array or a pointer to a function. Without a name
+// it reports an error and leaves *name NULL.
+static TypeSpec parser_parse_typedef_declarator(Parser *parser, TypeSpec type, char **name) {
+    parser_add_stars(parser, &type, parser_parse_stars(parser));
+
+    // "(*name)(parameters)" is a pointer to a function
+    bool pointer = parser_match(parser, TOKEN_LPAREN) && parser->peek_token.type == TOKEN_MULTIPLY;
+    if (pointer) {
+        parser_advance(parser);
+        parser_advance(parser);
+        parser_parse_type_qualifiers(parser);
+    }
+    if (!parser_match(parser, TOKEN_IDENTIFIER)) {
+        error_syntax(parser->current_token.line, parser->current_token.column, "Expected a name");
+        return type;
+    }
+    if (parser_reject_reserved(parser)) return type;
+    *name = strdup(parser->current_token.value);
+    parser_advance(parser);
+
+    int line = parser->current_token.line, column = parser->current_token.column;
+    int count = 0;
+    if (pointer) {
+        // "(*name[8])(parameters)" is an array of them
+        if (parser_match(parser, TOKEN_LBRACKET)) count = parser_parse_array_size(parser);
+        parser_expect(parser, TOKEN_RPAREN);
+    }
+    if (parser_match(parser, TOKEN_LPAREN)) {
+        type = (TypeSpec){TYPE_FUNCTION_POINTER, 0, count, NULL};
+        int depth = 0;
+        do {
+            if (parser_match(parser, TOKEN_LPAREN)) depth++;
+            if (parser_match(parser, TOKEN_RPAREN)) depth--;
+            parser_advance(parser);
+        } while (depth > 0 && !parser_match(parser, TOKEN_EOF));
+    } else if (pointer) {
+        error_syntax(line, column, "Pointers to arrays are not supported");
+        if (parser_match(parser, TOKEN_LBRACKET)) parser_parse_array_size(parser);
+    } else if (parser_match(parser, TOKEN_LBRACKET)) {
+        if (type.array) error_syntax(line, column, "Multi-dimensional arrays are not supported");
+        type.array = parser_parse_array_size(parser);
+    }
+    return type;
 }
 
 // Parses what follows the type in a variable declaration: stars, the name,
@@ -199,8 +530,9 @@ static ASTNode *parser_parse_declarator(Parser *parser, TypeSpec type, TypeQuali
     node->line = parser->current_token.line;
     node->column = parser->current_token.column;
     node->pointer_depth = type.depth;
-    node->is_array = type.array > 0;
+    node->is_array = type.array != 0;
     node->array_size = type.array;
+    node->record = type.record;
     parser_hide_type(parser, parser->current_token.value);
     parser_advance(parser);
 
@@ -211,6 +543,12 @@ static ASTNode *parser_parse_declarator(Parser *parser, TypeSpec type, TypeQuali
         node->is_array = true;
         node->array_size = parser_parse_array_size(parser);
     }
+    if (node->array_size < 0) node->array_size = 0;     // the initializer decides
+
+    Attributes attributes = {0};
+    parser_parse_attributes(parser, &attributes);
+    node->align = attributes.align;
+    node->is_weak = attributes.weak;
 
     if (parser_match(parser, TOKEN_ASSIGN)) {
         parser_advance(parser);
@@ -248,6 +586,14 @@ Parser *parser_create(Lexer *lexer) {
 void parser_destroy(Parser *parser) {
     if (parser) {
         parser_leave_scope(parser, (TypeScope){0, 0});
+        while (parser->records) {
+            RecordType *record = parser->records;
+            parser->records = record->next;
+            for (int i = 0; i < record->field_count; i++) free(record->fields[i].name);
+            free(record->fields);
+            free(record->tag);
+            free(record);
+        }
         free(parser->type_names);
         free(parser);
     }
@@ -463,6 +809,8 @@ ASTNode *parser_parse_declaration(Parser *parser) {
         else is_extern = true;
         parser_advance(parser);
     }
+    Attributes attributes = {0};
+    parser_parse_attributes(parser, &attributes);
     TypeQualifier qualifiers = parser_parse_type_qualifiers(parser);
 
     if (!parser_starts_type(parser, parser->current_token)) {
@@ -473,6 +821,12 @@ ASTNode *parser_parse_declaration(Parser *parser) {
 
     // Qualifiers may follow the type too ("int const x")
     qualifiers |= parser_parse_type_qualifiers(parser);
+
+    if (type.record && parser_match(parser, TOKEN_SEMICOLON)) {
+        parser_advance(parser);     // only declares the type
+        return ast_create_struct(type.record->tag);
+    }
+    parser_parse_attributes(parser, &attributes);
 
     // The stars belong to the declarator, but a function needs them as well,
     // so parse them here and hand them on.
@@ -486,6 +840,8 @@ ASTNode *parser_parse_declaration(Parser *parser) {
         ASTNode *func = parser_parse_function(parser, type.base, name);
         if (func) {
             func->pointer_depth = type.depth;
+            func->record = type.record;
+            func->is_weak |= attributes.weak;
             func->is_static = is_static;
             func->line = line;
             func->column = column;
@@ -497,6 +853,8 @@ ASTNode *parser_parse_declaration(Parser *parser) {
     ASTNode *var = parser_parse_declarator(parser, type, qualifiers);
     if (!var) return NULL;
     var->is_static = is_static;
+    var->is_weak |= attributes.weak;
+    if (attributes.align > var->align) var->align = attributes.align;
     if (is_extern) {
         error_syntax(var->line, var->column, "extern variables are not supported");
     }
@@ -1098,7 +1456,7 @@ ASTNode *parser_parse_primary_expression(Parser *parser) {
     if (primary && primary->type == AST_IDENTIFIER) {
         if (parser_match(parser, TOKEN_LPAREN)) {
             primary = parser_parse_call_expression(parser, primary);
-        } else if (parser_match(parser, TOKEN_DOT)) {
+        } else if (parser->objc_mode && parser_match(parser, TOKEN_DOT)) {
             primary = parser_parse_property_access(parser, primary);
         }
     }
@@ -1244,12 +1602,19 @@ ASTNode *parser_parse_function(Parser *parser, DataType return_type, char *name)
             type.depth++;
         }
         param->pointer_depth = type.depth;
+        param->record = type.record;
+        Attributes ignored = {0};
+        parser_parse_attributes(parser, &ignored);
         ast_add_parameter(func, param);
 
         if (!parser_match(parser, TOKEN_COMMA)) break;
         parser_advance(parser);
     }
     parser_expect(parser, TOKEN_RPAREN);
+
+    Attributes attributes = {0};
+    parser_parse_attributes(parser, &attributes);
+    func->is_weak = attributes.weak;
 
     if (parser_match(parser, TOKEN_LBRACE)) {
         func->data.function_decl.body = parser_parse_compound_statement(parser);
@@ -1427,7 +1792,7 @@ ASTNode *parser_parse_compound_statement(Parser *parser) {
             TypeSpec var_type = parser_parse_base_type(parser);
             qualifiers |= parser_parse_type_qualifiers(parser);
 
-            while (true) {
+            while (!(var_type.record && parser_match(parser, TOKEN_SEMICOLON))) {
                 ASTNode *var = parser_parse_declarator(parser, var_type, qualifiers);
                 if (!var) break;
                 ast_add_statement(compound, var);
@@ -1501,7 +1866,8 @@ ASTNode *parser_parse_expression(Parser *parser) {
 // Builds target = value, or target op= value when op is not TOKEN_UNKNOWN
 static ASTNode *parser_create_assignment(ASTNode *target, TokenType op, ASTNode *value, bool is_postfix) {
     if (!target || (target->type != AST_IDENTIFIER && target->type != AST_ARRAY_ACCESS &&
-                    target->type != AST_POINTER_DEREFERENCE)) {
+                    target->type != AST_POINTER_DEREFERENCE &&
+                    target->type != AST_MEMBER_ACCESS)) {
         error_syntax(target ? target->line : 0, target ? target->column : 0,
                      "Invalid left-hand side in assignment");
         ast_destroy(target);
@@ -1654,14 +2020,8 @@ ASTNode *parser_parse_typedef(Parser *parser) {
     parser_parse_type_qualifiers(parser);
 
     ASTNode *base_node = NULL;
-    TypeSpec base = {TYPE_UNKNOWN, 0, 0};
-    if (parser_match(parser, TOKEN_STRUCT)) {
-        base.base = TYPE_STRUCT;
-        base_node = parser_parse_struct(parser);
-    } else if (parser_match(parser, TOKEN_UNION)) {
-        base.base = TYPE_UNION;
-        base_node = parser_parse_union(parser);
-    } else if (parser_match(parser, TOKEN_ENUM)) {
+    TypeSpec base = {TYPE_UNKNOWN, 0, 0, NULL};
+    if (parser_match(parser, TOKEN_ENUM)) {
         base.base = TYPE_ENUM;
         base_node = parser_parse_enum(parser);
     } else if (parser_starts_type(parser, parser->current_token)) {
@@ -1679,46 +2039,23 @@ ASTNode *parser_parse_typedef(Parser *parser) {
 
     char *name = NULL;
     while (true) {
-        TypeSpec type = base;
-        parser_add_stars(parser, &type, parser_parse_stars(parser));
-
-        // "(*name)(parameters)" is a pointer to a function
-        bool pointer = parser_match(parser, TOKEN_LPAREN) && parser->peek_token.type == TOKEN_MULTIPLY;
-        if (pointer) {
-            parser_advance(parser);
-            parser_advance(parser);
-        }
-        if (!parser_match(parser, TOKEN_IDENTIFIER) || parser_reject_reserved(parser)) {
-            if (!parser_match(parser, TOKEN_IDENTIFIER)) {
-                error_syntax(parser->current_token.line, parser->current_token.column,
-                             "Expected typedef name");
-            }
+        free(name);
+        name = NULL;
+        int line = parser->current_token.line, column = parser->current_token.column;
+        TypeSpec type = parser_parse_typedef_declarator(parser, base, &name);
+        if (!name) {
             parser_skip_member(parser);
-            free(name);
             ast_destroy(base_node);
             return NULL;
         }
-        free(name);
-        name = strdup(parser->current_token.value);
-        parser_advance(parser);
-        if (pointer) parser_expect(parser, TOKEN_RPAREN);
-
-        if (parser_match(parser, TOKEN_LPAREN)) {
-            type = (TypeSpec){TYPE_FUNCTION_POINTER, 0, 0};
-            int depth = 0;
-            do {
-                if (parser_match(parser, TOKEN_LPAREN)) depth++;
-                if (parser_match(parser, TOKEN_RPAREN)) depth--;
-                parser_advance(parser);
-            } while (depth > 0 && !parser_match(parser, TOKEN_EOF));
-        } else if (pointer) {
-            error_syntax(parser->current_token.line, parser->current_token.column,
-                         "Pointers to arrays are not supported");
-        } else if (parser_match(parser, TOKEN_LBRACKET)) {
-            int line = parser->current_token.line, column = parser->current_token.column;
-            if (type.array) error_syntax(line, column, "Multi-dimensional arrays are not supported");
-            type.array = parser_parse_array_size(parser);
-            if (!type.array) error_syntax(line, column, "An array type needs a size");
+        if (type.array < 0) error_syntax(line, column, "An array type needs a size");
+        Attributes attributes = {0};
+        parser_parse_attributes(parser, &attributes);
+        if (attributes.align) {
+            error_syntax(line, column, "An alignment is not supported on a typedef; put it after the '}'");
+        }
+        if (attributes.packed) {
+            fprintf(stderr, "Warning at line %d: 'packed' has no effect after the name '%s'\n", line, name);
         }
         parser_add_name(parser, name, type, true);
 
@@ -1730,70 +2067,6 @@ ASTNode *parser_parse_typedef(Parser *parser) {
     ASTNode *typedef_node = ast_create_typedef(base_node, name);
     free(name);
     return typedef_node;
-}
-
-// Parse struct declarations
-ASTNode *parser_parse_struct(Parser *parser) {
-    parser_advance(parser); // consume 'struct'
-
-    char *struct_name = NULL;
-    if (parser_match(parser, TOKEN_IDENTIFIER)) {
-        struct_name = strdup(parser->current_token.value);
-        parser_advance(parser);
-    }
-
-    ASTNode *struct_node = ast_create_struct(struct_name);
-
-    // If there's a body, parse it
-    if (parser_match(parser, TOKEN_LBRACE)) {
-        parser_advance(parser);
-
-        while (!parser_match(parser, TOKEN_RBRACE) && !parser_match(parser, TOKEN_EOF)) {
-            ASTNode *member = parser_parse_struct_member(parser);
-            if (member) {
-                ast_add_struct_member(struct_node, member);
-            } else {
-                parser_skip_member(parser);
-            }
-        }
-
-        parser_expect(parser, TOKEN_RBRACE);
-    }
-
-    if (struct_name) free(struct_name);
-    return struct_node;
-}
-
-// Parse union declarations
-ASTNode *parser_parse_union(Parser *parser) {
-    parser_advance(parser); // consume 'union'
-
-    char *union_name = NULL;
-    if (parser_match(parser, TOKEN_IDENTIFIER)) {
-        union_name = strdup(parser->current_token.value);
-        parser_advance(parser);
-    }
-
-    ASTNode *union_node = ast_create_union(union_name);
-
-    // If there's a body, parse it
-    if (parser_match(parser, TOKEN_LBRACE)) {
-        parser_advance(parser);
-
-        while (!parser_match(parser, TOKEN_RBRACE) && !parser_match(parser, TOKEN_EOF)) {
-            ASTNode *member = parser_parse_struct_member(parser); // Same as struct member
-            if (member) {
-                ast_add_union_member(union_node, member);
-            } else {
-                parser_skip_member(parser);
-            }
-        }
-
-        parser_expect(parser, TOKEN_RBRACE);
-    }
-
-    if (union_name) free(union_name);
-    return union_node;
 }
 
 // Parse enum declarations
@@ -1861,135 +2134,11 @@ ASTNode *parser_parse_enum(Parser *parser) {
     return enum_node;
 }
 
-// Parse struct/union members (supports bitfields)
-ASTNode *parser_parse_struct_member(Parser *parser) {
-    // Parse qualifiers
-    TypeQualifier qualifiers = parser_parse_type_qualifiers(parser);
-
-    // Parse type
-    DataType member_type = TYPE_UNKNOWN;
-    ASTNode *type_node = NULL;
-
-    TypeSpec spec = {TYPE_UNKNOWN, 0, 0};
-    if (parser_starts_type(parser, parser->current_token)) {
-        spec = parser_parse_base_type(parser);
-        member_type = spec.base;
-    } else if (parser_match(parser, TOKEN_STRUCT)) {
-        type_node = parser_parse_struct(parser);
-    } else if (parser_match(parser, TOKEN_UNION)) {
-        type_node = parser_parse_union(parser);
-    } else if (parser_match(parser, TOKEN_ENUM)) {
-        type_node = parser_parse_enum(parser);
-    } else {
-        error_syntax(parser->current_token.line, parser->current_token.column,
-                    "Expected type specifier in struct member");
-        return NULL;
-    }
-
-    // Parse qualifiers after type
-    TypeQualifier post_qualifiers = parser_parse_type_qualifiers(parser);
-    qualifiers |= post_qualifiers;
-
-    // Parse member name
-    if (!parser_match(parser, TOKEN_IDENTIFIER)) {
-        error_syntax(parser->current_token.line, parser->current_token.column,
-                    "Expected member name");
-        if (type_node) ast_destroy(type_node);
-        return NULL;
-    }
-
-    char *member_name = strdup(parser->current_token.value);
-    parser_advance(parser);
-
-    // Check for bitfield specification
-    int bitfield_width = -1;
-    if (parser_match(parser, TOKEN_COLON)) {
-        parser_advance(parser);
-        if (parser_match(parser, TOKEN_NUMBER)) {
-            bitfield_width = atoi(parser->current_token.value);
-            parser_advance(parser);
-        } else {
-            error_syntax(parser->current_token.line, parser->current_token.column,
-                        "Expected bitfield width");
-            free(member_name);
-            if (type_node) ast_destroy(type_node);
-            return NULL;
-        }
-    }
-
-    parser_expect(parser, TOKEN_SEMICOLON);
-
-    ASTNode *member = ast_create_struct_member(member_type, member_name, bitfield_width);
-    if (member) {
-        member->data.struct_member.qualifiers = qualifiers;
-        member->pointer_depth = spec.depth;
-        member->is_array = spec.array > 0;
-        member->array_size = spec.array;
-    }
-    if (type_node) {
-        ast_set_member_type_node(member, type_node);
-    }
-
-    free(member_name);
-    return member;
-}
-
-// Parse general type declarations (for typedef, function parameters, etc.)
-ASTNode *parser_parse_type_declaration(Parser *parser) {
-    if (parser_match(parser, TOKEN_STRUCT)) {
-        return parser_parse_struct(parser);
-    } else if (parser_match(parser, TOKEN_UNION)) {
-        return parser_parse_union(parser);
-    } else if (parser_match(parser, TOKEN_ENUM)) {
-        return parser_parse_enum(parser);
-    } else if (parser_is_type_specifier(parser->current_token.type)) {
-        DataType type = parser_parse_type_specifier(parser);
-        return ast_create_basic_type(type);
-    }
-
-    return NULL;
-}
-
 // Updated declaration parser to handle new types
 ASTNode *parser_parse_declaration_extended(Parser *parser) {
     // Check for typedef first
     if (parser_match(parser, TOKEN_TYPEDEF)) {
         return parser_parse_typedef(parser);
-    }
-
-    // Check for struct/union/enum declarations
-    if (parser_match(parser, TOKEN_STRUCT)) {
-        ASTNode *struct_node = parser_parse_struct(parser);
-        // Handle variable declarations with this struct type
-        if (parser_match(parser, TOKEN_IDENTIFIER)) {
-            char *var_name = strdup(parser->current_token.value);
-            parser_advance(parser);
-            parser_expect(parser, TOKEN_SEMICOLON);
-
-            ASTNode *var_decl = ast_create_var_decl_with_type_node(struct_node, var_name);
-            free(var_name);
-            return var_decl;
-        } else {
-            parser_expect(parser, TOKEN_SEMICOLON);
-            return struct_node;
-        }
-    }
-
-    if (parser_match(parser, TOKEN_UNION)) {
-        ASTNode *union_node = parser_parse_union(parser);
-        // Handle variable declarations with this union type
-        if (parser_match(parser, TOKEN_IDENTIFIER)) {
-            char *var_name = strdup(parser->current_token.value);
-            parser_advance(parser);
-            parser_expect(parser, TOKEN_SEMICOLON);
-
-            ASTNode *var_decl = ast_create_var_decl_with_type_node(union_node, var_name);
-            free(var_name);
-            return var_decl;
-        } else {
-            parser_expect(parser, TOKEN_SEMICOLON);
-            return union_node;
-        }
     }
 
     if (parser_match(parser, TOKEN_ENUM)) {
@@ -2066,16 +2215,23 @@ ASTNode *parser_parse_unary_expression(Parser *parser) {
     if (parser_match(parser, TOKEN_SIZEOF)) {
         int line = parser->current_token.line, column = parser->current_token.column;
         parser_advance(parser);
-        parser_expect(parser, TOKEN_LPAREN);
-        if (!parser_starts_type(parser, parser->current_token)) {
-            error_syntax(line, column, "sizeof is only supported with a type, as in sizeof(int)");
-            return NULL;
+        if (!parser_match(parser, TOKEN_LPAREN) || !parser_starts_type(parser, parser->peek_token)) {
+            ASTNode *node = calloc(1, sizeof(ASTNode));
+            if (!node) error_fatal("Memory allocation failed");
+            node->type = AST_SIZEOF_EXPR;
+            node->line = line;
+            node->column = column;
+            node->data.sizeof_expr.operand = parser_parse_unary_expression(parser);
+            return node;
         }
+        parser_advance(parser);
         TypeSpec type = parser_parse_type_name(parser);
+        if (parser_match(parser, TOKEN_LBRACKET) && !type.array) {
+            type.array = parser_parse_array_size(parser);
+        }
         parser_expect(parser, TOKEN_RPAREN);
-        long size = type.depth ? 8 : data_type_size(type.base);
+        long size = type_spec_size(type);
         if (!size) error_syntax(line, column, "sizeof is not supported for this type");
-        if (type.array) size *= type.array;
         return ast_create_number(size, TYPE_UNSIGNED_LONG);
     }
 
@@ -2088,10 +2244,22 @@ ASTNode *parser_parse_unary_expression(Parser *parser) {
         cast->column = parser->current_token.column;
         parser_advance(parser);
         TypeSpec type = parser_parse_type_name(parser);
-        if (type.array) error_syntax(cast->line, cast->column, "Cannot cast to an array type");
+        if (parser_match(parser, TOKEN_LBRACKET) && !type.array) {
+            type.array = parser_parse_array_size(parser);
+        }
+        cast->record = type.record;
         cast->data.cast_expr.target_type = type.base;
         cast->pointer_depth = type.depth;
         parser_expect(parser, TOKEN_RPAREN);
+        if (parser_match(parser, TOKEN_LBRACE)) {
+            // (type){...} makes an object, which can be used like a variable
+            cast->type = AST_COMPOUND_LITERAL;
+            cast->is_array = type.array != 0;
+            cast->array_size = type.array > 0 ? type.array : 0;
+            cast->data.cast_expr.operand = parser_parse_array_literal(parser);
+            return parser_parse_postfix(parser, cast);
+        }
+        if (type.array) error_syntax(cast->line, cast->column, "Cannot cast to an array type");
         cast->data.cast_expr.operand = parser_parse_unary_expression(parser);
         return cast;
     }
@@ -2347,7 +2515,43 @@ ASTNode* parser_parse_array_literal(Parser* parser) {
             if (element_count % 64 == 0) {
                 elements = realloc(elements, sizeof(ASTNode*) * (element_count + 64));
             }
-            elements[element_count++] = parser_parse_expression(parser);
+            int line_of_element = parser->current_token.line;
+            int column_of_element = parser->current_token.column;
+            char *field = NULL;
+            long index = -1;
+            if (parser_match(parser, TOKEN_DOT)) {
+                parser_advance(parser);
+                if (parser_match(parser, TOKEN_IDENTIFIER)) field = strdup(parser->current_token.value);
+                parser_expect(parser, TOKEN_IDENTIFIER);
+            } else if (parser_match(parser, TOKEN_LBRACKET)) {
+                int index_line = parser->current_token.line, index_column = parser->current_token.column;
+                parser_advance(parser);
+                if (parser_parse_constant(parser, &index) && (index < 0 || index >= INT_MAX)) {
+                    error_syntax(index_line, index_column, "This array index is out of range");
+                    index = -1;
+                }
+                parser_expect(parser, TOKEN_RBRACKET);
+            }
+            if (field || index >= 0) {
+                if (parser_match(parser, TOKEN_DOT) || parser_match(parser, TOKEN_LBRACKET)) {
+                    error_syntax(parser->current_token.line, parser->current_token.column,
+                                 "Only one .member or [index] is supported before '='");
+                }
+                parser_expect(parser, TOKEN_ASSIGN);
+            }
+            ASTNode *element = parser_match(parser, TOKEN_LBRACE)
+                ? parser_parse_array_literal(parser) : parser_parse_expression(parser);
+            if (!element) {
+                free(field);
+                break;          // already reported
+            }
+            if (!element->line) {
+                element->line = line_of_element;
+                element->column = column_of_element;
+            }
+            element->init_field = field;
+            element->init_index = (int)index + 1;
+            elements[element_count++] = element;
 
             if (parser_match(parser, TOKEN_COMMA)) {
                 parser_advance(parser);
@@ -2393,21 +2597,40 @@ ASTNode* parser_parse_pointer_dereference(Parser* parser) {
 }
 
 // Enhanced primary expression parsing to include arrays
-ASTNode *parser_parse_primary_expression_with_arrays(Parser *parser) {
-    ASTNode *primary = parser_parse_primary_expression(parser);
-
-    // Handle array access after primary expression
-    if (primary) {
-        primary = parser_parse_array_access(parser, primary);
-
-        if (parser_match(parser, TOKEN_INCREMENT) || parser_match(parser, TOKEN_DECREMENT)) {
+// Parses what can follow an expression: [index], .member, ->member, ++ and --
+static ASTNode *parser_parse_postfix(Parser *parser, ASTNode *primary) {
+    while (primary) {
+        int line = parser->current_token.line, column = parser->current_token.column;
+        if (parser_match(parser, TOKEN_LBRACKET)) {
+            primary = parser_parse_array_access(parser, primary);
+        } else if (parser_match(parser, TOKEN_DOT) || parser_match(parser, TOKEN_ARROW)) {
+            TokenType op = parser->current_token.type;
+            parser_advance(parser);
+            if (!parser_match(parser, TOKEN_IDENTIFIER)) {
+                error_syntax(line, column, "Expected the name of a member");
+                break;
+            }
+            primary = ast_create_property_access(primary, parser->current_token.value);
+            primary->data.binary_expr.operator = op;
+            primary->line = line;
+            primary->column = column;
+            parser_advance(parser);
+        } else if (parser_match(parser, TOKEN_INCREMENT) || parser_match(parser, TOKEN_DECREMENT)) {
             TokenType op = parser_match(parser, TOKEN_INCREMENT) ? TOKEN_PLUS : TOKEN_MINUS;
             parser_advance(parser);
             primary = parser_create_assignment(primary, op, ast_create_number(1, TYPE_INT), true);
+        } else if (parser_match(parser, TOKEN_LPAREN)) {
+            error_syntax(line, column, "Calls through pointers are not supported");
+            break;
+        } else {
+            break;
         }
     }
-
     return primary;
+}
+
+ASTNode *parser_parse_primary_expression_with_arrays(Parser *parser) {
+    return parser_parse_postfix(parser, parser_parse_primary_expression(parser));
 }
 
 // Update unary expression parsing to include address-of and dereference
