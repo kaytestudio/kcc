@@ -37,10 +37,20 @@ typedef struct {
     int offset;     // distance below the frame pointer (locals only)
 
     // Globals only; they can be declared more than once
+    // A static local is kept as a global, and its name in the function refers to that
+    int static_index;       // one more than its place in the globals, or 0
     ASTNode *definition;    // the declaration that defines it, or NULL if another file does
     bool is_static, is_weak, is_used;
     int align;
 } Variable;
+
+/** The values a switch can jump to, collected while generating its body. */
+typedef struct SwitchState {
+    struct { long low, high; int label; } *cases;
+    int case_count, case_cap;
+    int default_label;      // -1 when there is none
+    CType type;             // of the value being tested
+} SwitchState;
 
 typedef struct HostState {
     Variable *locals;
@@ -63,10 +73,17 @@ typedef struct HostState {
     int break_labels[MAX_LOOP_DEPTH];
     int continue_labels[MAX_LOOP_DEPTH];
     int loop_depth;
+    SwitchState *current_switch;
+    struct { char *name; int label; bool defined; ASTNode *used_by; } *labels;
+    int label_count, label_cap;
+    const char *function_name;
+    FILE *static_data;      // the static locals, written as they are declared
+    int static_count;
 } HostState;
 
 static CType gen_expr(CodeGenerator *cg, ASTNode *node);
 static void gen_stmt(CodeGenerator *cg, ASTNode *node);
+static void gen_global(CodeGenerator *cg, ASTNode *node, Variable *var);
 
 #define IS_ARM(cg) ((cg)->target.arch == KCC_ARCH_ARM64)
 #define IS_MACOS(cg) ((cg)->target.platform == KCC_PLATFORM_MACOS)
@@ -267,6 +284,7 @@ static Variable *add_local(CodeGenerator *cg, const char *name, CType type, int 
     }
     hs->locals = grow(hs->locals, hs->local_count, &hs->local_cap, sizeof(Variable));
     Variable *var = &hs->locals[hs->local_count++];
+    *var = (Variable){0};
     var->name = strdup(name);
     var->type = type;
     var->offset = (int)offset;
@@ -640,6 +658,11 @@ static CType gen_address(CodeGenerator *cg, ASTNode *node) {
         case AST_IDENTIFIER: {
             const char *name = node->data.identifier.name;
             Variable *var = find_variable(hs->locals, hs->local_count, name);
+            if (var && var->static_index) {
+                var = &hs->globals[var->static_index - 1];
+                emit_global_address(cg, var);
+                return var->type;
+            }
             if (var) {
                 emit_local_address(cg, var->offset);
                 return var->type;
@@ -1858,26 +1881,54 @@ static bool declared_type(CodeGenerator *cg, ASTNode *node, CType *type) {
     return true;
 }
 
+/** Declares a static variable of a function: a global with a name of its own. */
+static void gen_static_local(CodeGenerator *cg, ASTNode *node, CType type) {
+    HostState *hs = cg->host;
+    const char *name = node->data.var_decl.name;
+    size_t length = strlen(hs->function_name) + strlen(name) + 16;
+
+    hs->globals = grow(hs->globals, hs->global_count, &hs->global_cap, sizeof(Variable));
+    Variable *var = &hs->globals[hs->global_count++];
+    *var = (Variable){0};
+    var->name = malloc(length);
+    if (!var->name) error_fatal("Out of memory in code generator");
+    snprintf(var->name, length, "%s.%s.%d", hs->function_name, name, hs->static_count++);
+    var->type = type;
+    var->is_static = true;
+    var->align = node->align;
+    var->definition = node;
+
+    hs->locals = grow(hs->locals, hs->local_count, &hs->local_cap, sizeof(Variable));
+    Variable *alias = &hs->locals[hs->local_count++];
+    *alias = (Variable){0};
+    alias->name = strdup(name);
+    alias->type = type;
+    alias->static_index = hs->global_count;
+
+    // Its initializer can use other static locals, so it has to be read here
+    Variable copy = *var;       // the array can move while reading it
+    FILE *output = cg->output_file;
+    cg->output_file = hs->static_data;
+    gen_global(cg, node, &copy);
+    cg->output_file = output;
+}
+
 static void gen_local(CodeGenerator *cg, ASTNode *node) {
     HostState *hs = cg->host;
     ASTNode *init = node->data.var_decl.initializer;
     CType type;
-    if (node->is_static) {
-        fail(node, "Static local variable '%s' is not supported", node->data.var_decl.name);
-        return;
-    }
     if (!declared_type(cg, node, &type)) return;
-
-    int offset = add_local(cg, node->data.var_decl.name, type, node->align)->offset;
-    if (hs->local_count > 1) {
-        // Reject a second declaration in the same scope.
-        for (int i = hs->local_count - 2; i >= cg->scope_start; i--) {
-            if (strcmp(hs->locals[i].name, node->data.var_decl.name) == 0) {
-                fail(node, "'%s' is already declared in this scope", node->data.var_decl.name);
-                return;
-            }
+    for (int i = hs->local_count - 1; i >= cg->scope_start; i--) {
+        if (strcmp(hs->locals[i].name, node->data.var_decl.name) == 0) {
+            fail(node, "'%s' is already declared in this scope", node->data.var_decl.name);
+            return;
         }
     }
+    if (node->is_static) {
+        gen_static_local(cg, node, type);
+        return;
+    }
+    int offset = add_local(cg, node->data.var_decl.name, type, node->align)->offset;
     if (!init) return;
 
     if (init->type == AST_ARRAY_LITERAL && !type.array && !is_record(type)) {
@@ -1898,6 +1949,12 @@ static void gen_local(CodeGenerator *cg, ASTNode *node) {
     }
 }
 
+/** Compares two constants of the same type. */
+static int compare_values(CodeGenerator *cg, CType type, long a, long b) {
+    if (is_unsigned(cg, type)) return ((unsigned long)a > (unsigned long)b) - ((unsigned long)a < (unsigned long)b);
+    return (a > b) - (a < b);
+}
+
 static bool enter_loop(CodeGenerator *cg, ASTNode *node, int break_label, int continue_label) {
     HostState *hs = cg->host;
     if (hs->loop_depth >= MAX_LOOP_DEPTH) {
@@ -1908,6 +1965,129 @@ static bool enter_loop(CodeGenerator *cg, ASTNode *node, int break_label, int co
     hs->continue_labels[hs->loop_depth] = continue_label;
     hs->loop_depth++;
     return true;
+}
+
+/** Finds the number of a label by its name in the function, or gives it one. */
+static int find_label(HostState *hs, const char *name) {
+    for (int i = 0; i < hs->label_count; i++) {
+        if (strcmp(hs->labels[i].name, name) == 0) return i;
+    }
+    hs->labels = grow(hs->labels, hs->label_count, &hs->label_cap, sizeof(*hs->labels));
+    hs->labels[hs->label_count].name = strdup(name);
+    hs->labels[hs->label_count].label = -1;
+    hs->labels[hs->label_count].defined = false;
+    hs->labels[hs->label_count].used_by = NULL;
+    return hs->label_count++;
+}
+
+/** Emits a label at this place in the code, and what jumps to it. */
+static void gen_label(CodeGenerator *cg, ASTNode *node) {
+    HostState *hs = cg->host;
+    int label = new_label(cg);
+    if (node->data.label_stmt.name) {
+        int i = find_label(hs, node->data.label_stmt.name);
+        if (hs->labels[i].defined) fail(node, "The label '%s' is defined twice", hs->labels[i].name);
+        if (hs->labels[i].label < 0) hs->labels[i].label = label;
+        hs->labels[i].defined = true;
+        label = hs->labels[i].label;
+    } else if (!hs->current_switch) {
+        fail(node, "%s used outside a switch", node->data.label_stmt.low ? "case" : "default");
+    } else if (!node->data.label_stmt.low) {
+        if (hs->current_switch->default_label >= 0) fail(node, "This switch already has a default");
+        hs->current_switch->default_label = label;
+    } else {
+        SwitchState *sw = hs->current_switch;
+        bool char_unsigned = codegen_char_is_unsigned(cg->target);
+        ASTNode *last = node->data.label_stmt.high ? node->data.label_stmt.high : node->data.label_stmt.low;
+        long low, high;
+        DataType type;
+        if (!const_value(cg, char_unsigned, node->data.label_stmt.low, &low, &type) ||
+            !const_value(cg, char_unsigned, last, &high, &type)) {
+            fail(node, "The value of a case must be a constant that kcc can evaluate");
+            low = high = 0;
+        } else {
+            low = convert_const(char_unsigned, low, sw->type.base);
+            high = convert_const(char_unsigned, high, sw->type.base);
+            if (compare_values(cg, sw->type, low, high) > 0) fail(node, "This range of values is empty");
+            for (int i = 0; i < sw->case_count; i++) {
+                if (compare_values(cg, sw->type, low, sw->cases[i].high) <= 0 &&
+                    compare_values(cg, sw->type, high, sw->cases[i].low) >= 0) {
+                    fail(node, "This switch already has a case for this value");
+                    break;
+                }
+            }
+        }
+        sw->cases = grow(sw->cases, sw->case_count, &sw->case_cap, sizeof(*sw->cases));
+        sw->cases[sw->case_count].low = low;
+        sw->cases[sw->case_count].high = high;
+        sw->cases[sw->case_count++].label = label;
+    }
+    emit_label(cg, label);
+    gen_stmt(cg, node->data.label_stmt.statement);
+}
+
+/** Compares x0 / rax with a constant. Uses x9 or rcx. */
+static void emit_compare_const(CodeGenerator *cg, long value) {
+    if (IS_ARM(cg) && value >= 0 && value <= 4095) {
+        codegen_emit(cg, "    cmp x0, #%ld", value);
+    } else if (IS_ARM(cg)) {
+        arm_load_const(cg, 9, value);
+        codegen_emit(cg, "    cmp x0, x9");
+    } else if (value >= INT32_MIN && value <= INT32_MAX) {
+        codegen_emit(cg, "    cmpq $%ld, %%rax", value);
+    } else {
+        codegen_emit(cg, "    movabsq $%ld, %%rcx", value);
+        codegen_emit(cg, "    cmpq %%rcx, %%rax");
+    }
+}
+
+/**
+ * Generates a switch. Its body comes first, which collects the cases; the
+ * value stays in x0 / rax until the comparisons after it.
+ */
+static void gen_switch(CodeGenerator *cg, ASTNode *node) {
+    HostState *hs = cg->host;
+    int choose = new_label(cg), end = new_label(cg);
+    CType type = gen_value(cg, node->data.while_stmt.condition);
+    if (is_pointer(type)) {
+        fail(node, "The value of a switch must be an integer");
+        return;
+    }
+    SwitchState sw = {0}, *outer = hs->current_switch;
+    sw.default_label = -1;
+    sw.type = make_type(promote(type.base), 0);
+    bool zero = is_unsigned(cg, sw.type);
+    emit_jump(cg, choose);
+
+    // break leaves the switch, but continue still belongs to the loop around it
+    if (enter_loop(cg, node, end, hs->loop_depth ? hs->continue_labels[hs->loop_depth - 1] : -1)) {
+        hs->current_switch = &sw;
+        gen_stmt(cg, node->data.while_stmt.body);
+        hs->current_switch = outer;
+        hs->loop_depth--;
+    }
+    emit_jump(cg, end);
+
+    emit_label(cg, choose);
+    for (int i = 0; i < sw.case_count; i++) {
+        // Jump over an unconditional jump, which reaches further on arm64
+        int over = new_label(cg);
+        emit_compare_const(cg, sw.cases[i].low);
+        if (sw.cases[i].low == sw.cases[i].high) {
+            codegen_emit(cg, IS_ARM(cg) ? "    b.ne %s%d" : "    jne %s%d", label_prefix(cg), over);
+        } else {
+            codegen_emit(cg, "    %s %s%d", IS_ARM(cg) ? (zero ? "b.lo" : "b.lt") : (zero ? "jb" : "jl"),
+                         label_prefix(cg), over);
+            emit_compare_const(cg, sw.cases[i].high);
+            codegen_emit(cg, "    %s %s%d", IS_ARM(cg) ? (zero ? "b.hi" : "b.gt") : (zero ? "ja" : "jg"),
+                         label_prefix(cg), over);
+        }
+        emit_jump(cg, sw.cases[i].label);
+        emit_label(cg, over);
+    }
+    if (sw.default_label >= 0) emit_jump(cg, sw.default_label);
+    emit_label(cg, end);
+    free(sw.cases);
 }
 
 /** Records a function, which can be declared any number of times. */
@@ -2080,6 +2260,38 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
             break;
         }
 
+        case AST_DO_STATEMENT: {
+            int start = new_label(cg), next = new_label(cg), end = new_label(cg);
+            emit_label(cg, start);
+            if (enter_loop(cg, node, end, next)) {
+                gen_stmt(cg, node->data.while_stmt.body);
+                hs->loop_depth--;
+            }
+            emit_label(cg, next);
+            gen_value(cg, node->data.while_stmt.condition);
+            emit_jump_if_zero(cg, end);
+            emit_jump(cg, start);
+            emit_label(cg, end);
+            break;
+        }
+
+        case AST_SWITCH_BLOCK:
+            gen_switch(cg, node);
+            break;
+
+        case AST_LABEL_STATEMENT:
+            gen_label(cg, node);
+            break;
+
+        case AST_GOTO_STATEMENT: {
+            if (!node->data.label_stmt.name) break;     // already reported
+            int i = find_label(hs, node->data.label_stmt.name);
+            if (hs->labels[i].label < 0) hs->labels[i].label = new_label(cg);
+            if (!hs->labels[i].used_by) hs->labels[i].used_by = node;
+            emit_jump(cg, hs->labels[i].label);
+            break;
+        }
+
         case AST_FOR_STATEMENT: {
             int start = new_label(cg), next = new_label(cg), end = new_label(cg);
             int locals = hs->local_count, stack = hs->stack_size, scope = cg->scope_start;
@@ -2108,11 +2320,13 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
         case AST_BREAK_STATEMENT:
         case AST_CONTINUE_STATEMENT: {
             bool is_break = node->type == AST_BREAK_STATEMENT;
-            if (hs->loop_depth == 0) {
-                fail(node, "%s used outside a loop", is_break ? "break" : "continue");
+            int label = !hs->loop_depth ? -1 :
+                        (is_break ? hs->break_labels : hs->continue_labels)[hs->loop_depth - 1];
+            if (label < 0) {
+                fail(node, is_break ? "break used outside a loop or switch" : "continue used outside a loop");
                 break;
             }
-            emit_jump(cg, (is_break ? hs->break_labels : hs->continue_labels)[hs->loop_depth - 1]);
+            emit_jump(cg, label);
             break;
         }
 
@@ -2155,6 +2369,8 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
     hs->in_function = true;
     hs->stack_size = hs->max_stack_size = 0;
     hs->loop_depth = 0;
+    hs->current_switch = NULL;
+    hs->function_name = name;
     hs->return_label = new_label(cg);
     cg->scope_start = 0;
 
@@ -2249,6 +2465,11 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
         gen_stmt(cg, block->data.compound_stmt.statements[i]);
     }
     leave_scope(hs, 0, 0);
+    while (hs->label_count > 0) {
+        int i = --hs->label_count;
+        if (!hs->labels[i].defined) fail(hs->labels[i].used_by, "There is no label called '%s'", hs->labels[i].name);
+        free(hs->labels[i].name);
+    }
     hs->in_function = false;
     fclose(cg->output_file);
     cg->output_file = output;
@@ -2304,7 +2525,10 @@ static void emit_bytes(CodeGenerator *cg, const char *bytes, int count) {
 static bool const_lvalue(CodeGenerator *cg, ASTNode *node, const char **symbol, long *offset, CType *type) {
     HostState *hs = cg->host;
     if (node->type == AST_IDENTIFIER) {
-        Variable *var = find_variable(hs->globals, hs->global_count, node->data.identifier.name);
+        Variable *var = find_variable(hs->locals, hs->local_count, node->data.identifier.name);
+        if (var && !var->static_index) return false;
+        var = var ? &hs->globals[var->static_index - 1] :
+                    find_variable(hs->globals, hs->global_count, node->data.identifier.name);
         if (!var) return false;
         var->is_used = true;
         *symbol = var->name;
@@ -2392,7 +2616,7 @@ static void emit_global_value(CodeGenerator *cg, ASTNode *node, CType type, ASTN
 static void gen_global(CodeGenerator *cg, ASTNode *node, Variable *var) {
     CType type = var->type;
     ASTNode *init = node->data.var_decl.initializer;
-    const char *name = node->data.var_decl.name;
+    const char *name = var->name;
     int align = var->align > type_align(type) ? var->align : type_align(type);
     if (align < 8) align = 8;
     bool in_bss = !init && !IS_MACOS(cg);       // takes no space in the file
@@ -2488,6 +2712,7 @@ static void free_state(HostState *hs) {
     for (int i = 0; i < hs->string_count; i++) free(hs->strings[i]);
     for (int i = 0; i < hs->warned_count; i++) free(hs->warned[i]);
     free(hs->locals);
+    free(hs->labels);
     free(hs->globals);
     free(hs->functions);
     free(hs->strings);
@@ -2504,10 +2729,12 @@ static void check_function(CodeGenerator *cg, ASTNode *node) {
     char *text = NULL;
     size_t length = 0;
     int strings = hs->string_count;
-    cg->output_file = open_memstream(&text, &length);
+    FILE *static_data = hs->static_data;
+    cg->output_file = hs->static_data = open_memstream(&text, &length);
     if (!cg->output_file) error_fatal("Out of memory in code generator");
     gen_function(cg, node);
     fclose(cg->output_file);
+    hs->static_data = static_data;
     free(text);
     cg->output_file = output;
     while (hs->string_count > strings) free(hs->strings[--hs->string_count]);
@@ -2584,10 +2811,17 @@ bool codegen_generate(CodeGenerator *cg, ASTNode *ast) {
                  cg->target.platform == KCC_PLATFORM_LINUX ? "linux" : "bare-metal");
     if (IS_MACOS(cg)) codegen_emit(cg, ".build_version macos, 11, 0");
     codegen_emit(cg, ".text");
+    char *static_data = NULL;
+    size_t static_size = 0;
+    hs->static_data = open_memstream(&static_data, &static_size);
+    if (!hs->static_data) error_fatal("Out of memory in code generator");
     gen_functions(cg, decls, count);
+    fclose(hs->static_data);
 
     codegen_emit(cg, "");
     codegen_emit(cg, ".data");
+    fwrite(static_data, 1, static_size, cg->output_file);
+    free(static_data);
     for (int i = 0; i < count; i++) {
         if (decls[i]->type != AST_VAR_DECL && decls[i]->type != AST_VARIABLE_DECLARATION) continue;
         Variable *var = find_variable(hs->globals, hs->global_count, decls[i]->data.var_decl.name);

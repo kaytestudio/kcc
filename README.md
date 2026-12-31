@@ -125,16 +125,16 @@ for each CPU and compares the results with the system compiler's.
 - `enum`, with constants usable in array sizes and initializers
 - `struct` and `union`: nested and anonymous ones, pointers to them, `.` and `->`, assignment, passing and returning them by value, `{...}` initializers with `.member =` and `[index] =`, and `(type){...}`
 - `__attribute__` with `packed`, `aligned(N)` and `weak`; ones that only advise the compiler, such as `format`, are ignored
-- `static`, `extern` and `inline` functions; `extern` and repeated declarations of global variables
+- `static`, `extern` and `inline` functions; `static` variables inside functions; `extern` and repeated declarations of global variables
 - Functions, prototypes, recursion, calls to the C library including `printf`
-- `if`, `while`, `for`, `break`, `continue`, `return`; all operators except the comma operator
+- `if`, `while`, `do`, `for`, `switch` (also with `case 1 ... 5`), `break`, `continue`, `goto`, `return`; all operators except the comma operator
 - `typedef`; `size_t`, `uint8_t` and the other fixed-size types are always known
 - Casts, `sizeof`, constant expressions as array sizes, global variables, string and character literals
 - Inline assembly without operands: `asm("...")`, also with `volatile` and a list of changed registers
 - `#define` without parameters, `#if`/`#ifdef`/`#elif`/`#else`, `#include "file"`; system headers are skipped
 
 Not yet supported, and reported as errors: bit-fields,
-`switch`, `do`, `goto`, `static` variables inside functions, `float`, `double`, using function pointers,
+`float`, `double`, using function pointers,
 multi-dimensional arrays, macros with parameters, operands in inline assembly, and Objective-C.
 
 ### Windows with OpenZinc

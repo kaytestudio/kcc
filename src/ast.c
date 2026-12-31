@@ -398,6 +398,16 @@ void ast_destroy(ASTNode *node) {
             ast_destroy(node->data.if_stmt.else_stmt);
             break;
 
+        case AST_LABEL_STATEMENT:
+        case AST_GOTO_STATEMENT:
+            free(node->data.label_stmt.name);
+            ast_destroy(node->data.label_stmt.low);
+            ast_destroy(node->data.label_stmt.high);
+            ast_destroy(node->data.label_stmt.statement);
+            break;
+
+        case AST_DO_STATEMENT:
+        case AST_SWITCH_BLOCK:
         case AST_WHILE_STATEMENT:
             ast_destroy(node->data.while_stmt.condition);
             ast_destroy(node->data.while_stmt.body);

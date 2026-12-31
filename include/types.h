@@ -358,6 +358,10 @@ typedef enum {
     // NEW: Complex types - ADD THESE
     AST_FUNCTION_POINTER,
     AST_SIZEOF_EXPR,
+    AST_DO_STATEMENT,            // stored like a while loop
+    AST_SWITCH_BLOCK,            // a switch in C; stored like a while loop
+    AST_LABEL_STATEMENT,         // name:, case value: or default:
+    AST_GOTO_STATEMENT,
     AST_COMPOUND_LITERAL,        // (type){...}; stored like a cast
     AST_CAST_EXPR,
     AST_FLOAT_LITERAL,
@@ -793,6 +797,13 @@ struct ASTNode {
         struct {
             struct ASTNode *operand;
         } sizeof_expr;
+
+        struct {
+            char *name;                  // NULL for case and default
+            struct ASTNode *low;         // NULL for default
+            struct ASTNode *high;        // for "case low ... high:"
+            struct ASTNode *statement;   // the labelled one; not used by goto
+        } label_stmt;
 
         struct {
             DataType target_type;
