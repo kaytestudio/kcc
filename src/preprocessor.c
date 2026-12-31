@@ -94,7 +94,7 @@ void preprocessor_set_target(Preprocessor *pp, KccTarget target) {
     if (target.platform == KCC_PLATFORM_MACOS) {
         preprocessor_define_macro(pp, "__APPLE__", "1");
         preprocessor_define_macro(pp, "__MACH__", "1");
-    } else {
+    } else if (target.platform == KCC_PLATFORM_LINUX) {
         preprocessor_define_macro(pp, "__linux__", "1");
     }
     preprocessor_define_macro(pp, "__LP64__", "1");

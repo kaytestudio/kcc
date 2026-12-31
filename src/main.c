@@ -16,6 +16,7 @@ void print_usage(const char *program_name) {
     printf("  -o <file>     Specify output file\n");
     printf("  -arch <cpu>   Generate code for arm64 or x86_64 (default: this machine)\n");
     printf("  --target=<t>  arm64-macos, x86_64-macos, arm64-linux or x86_64-linux\n");
+    printf("  --bare-metal  Generate ELF assembly for no operating system; use with -S\n");
     printf("  -I <dir>      Search a directory for include files\n");
     printf("  -L <dir>      Search a directory for libraries\n");
     printf("  -l <name>     Link with a library\n");
@@ -33,6 +34,7 @@ void print_usage(const char *program_name) {
     printf("  %s -o hello hello.c\n", program_name);
     printf("  %s -arch x86_64 -o hello hello.c\n", program_name);
     printf("  %s -E macros.c > preprocessed.c\n", program_name);
+    printf("  %s -arch arm64 --bare-metal -S kernel.c\n", program_name);
 }
 
 void print_version(void) {
@@ -273,6 +275,8 @@ int main(int argc, char *argv[]) {
             opts.compile_only = true;
         } else if (strcmp(arg, "-E") == 0) {
             opts.preprocess_only = true;
+        } else if (strcmp(arg, "--bare-metal") == 0) {
+            opts.bare_metal = true;
         } else if (strcmp(arg, "--no-preprocess") == 0) {
             opts.no_preprocess = true;
         } else if (strncmp(arg, "--target=", 9) == 0) {
@@ -308,6 +312,7 @@ int main(int argc, char *argv[]) {
         print_usage(argv[0]);
         return 1;
     }
+    if (opts.bare_metal) opts.target.platform = KCC_PLATFORM_NONE;
     if (!opts.output_file) opts.output_file = opts.compile_only ? "a.o" : "a.out";
 
     int result = compile_file(opts.input_file, opts.output_file, &opts);

@@ -111,6 +111,9 @@ Any kcc build can generate code for either CPU. The default is the machine kcc r
 
 # Assembly only, also for the other operating system
 ./bin/kcc --target=x86_64-linux -S -o demo ../examples/multiarch_demo.c
+
+# ELF assembly for a program that runs without an operating system
+./bin/kcc -arch arm64 --bare-metal -S -o demo ../examples/multiarch_demo.c
 ```
 
 `tests/run_programs.sh bin/kcc` compiles and runs the programs in `tests/programs`
@@ -122,11 +125,12 @@ for each CPU and compares the results with the system compiler's.
 - Functions, prototypes, recursion, calls to the C library including `printf`
 - `if`, `while`, `for`, `break`, `continue`, `return`; all operators except `&=`, `|=`, `^=`, `<<=`, `>>=` and the comma operator
 - Casts, `sizeof(type)`, global variables, string and character literals
+- Inline assembly without operands: `asm("...")`, also with `volatile` and a list of changed registers
 - `#define` without parameters, `#if`/`#ifdef`/`#elif`/`#else`, `#include "file"`; system headers are skipped
 
 Not yet supported, and reported as errors: `struct`, `union`, `enum` and `typedef` in use,
 `switch`, `do`, `goto`, `float`, `double`, `short`, `unsigned`, function pointers,
-multi-dimensional arrays, macros with parameters, inline assembly, and Objective-C.
+multi-dimensional arrays, macros with parameters, operands in inline assembly, and Objective-C.
 
 ### Windows with OpenZinc
 

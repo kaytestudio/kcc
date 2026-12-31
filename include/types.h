@@ -213,6 +213,8 @@ typedef enum {
     TOKEN_BRIDGE_RETAINED,  // __bridge_retained
     TOKEN_BRIDGE_TRANSFER, // __bridge_transfer
 
+    TOKEN_ASM,             // asm, __asm__ or __asm
+
     TOKEN_MULTIPLY_ASSIGN, // *=
     TOKEN_DIVIDE_ASSIGN,   // /=
     TOKEN_MODULO_ASSIGN    // %=
@@ -301,6 +303,7 @@ typedef enum {
     AST_RETURN_STATEMENT,
     AST_BREAK_STATEMENT,
     AST_CONTINUE_STATEMENT,
+    AST_ASM_STATEMENT,
 
     // Objective-C Statements
     AST_OBJC_TRY_STATEMENT,
@@ -562,6 +565,12 @@ struct ASTNode {
         struct {
             struct ASTNode *expression;
         } return_stmt;
+
+        // Inline assembly, copied to the output as it is. The text still has
+        // its C escapes, like a string literal's.
+        struct {
+            char *code;
+        } asm_stmt;
 
         struct {
             struct ASTNode *condition;
@@ -825,7 +834,8 @@ typedef enum {
 /** Operating system that kcc generates code for */
 typedef enum {
     KCC_PLATFORM_MACOS,
-    KCC_PLATFORM_LINUX
+    KCC_PLATFORM_LINUX,
+    KCC_PLATFORM_NONE   // --bare-metal: ELF assembly for no operating system
 } KccPlatform;
 
 typedef struct {

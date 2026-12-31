@@ -30,6 +30,7 @@ ASTNode *ast_create_while_stmt(ASTNode *condition, ASTNode *body);
 ASTNode *ast_create_for_stmt(ASTNode *init, ASTNode *condition, ASTNode *update, ASTNode *body);
 ASTNode *ast_create_break_stmt(void);
 ASTNode *ast_create_continue_stmt(void);
+ASTNode *ast_create_asm_stmt(const char *code);
 ASTNode *ast_create_binary_expr(TokenType operator, ASTNode *left, ASTNode *right);
 ASTNode *ast_create_unary_expr(TokenType operator, ASTNode *operand);
 ASTNode *ast_create_call_expr(const char *function_name);

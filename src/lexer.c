@@ -37,6 +37,9 @@ static const struct {
     {"volatile", TOKEN_VOLATILE},
     {"static", TOKEN_STATIC},
     {"extern", TOKEN_EXTERN},
+    {"asm", TOKEN_ASM},
+    {"__asm__", TOKEN_ASM},
+    {"__asm", TOKEN_ASM},
     {NULL, TOKEN_UNKNOWN}
 };
 
@@ -478,6 +481,7 @@ const char *token_type_to_string(TokenType type) {
         case TOKEN_DEFAULT: return "default";
         case TOKEN_CONST: return "const";
         case TOKEN_VOLATILE: return "volatile";
+        case TOKEN_ASM: return "asm";
         case TOKEN_RESTRICT: return "restrict";
         default: return "UNKNOWN";
     }

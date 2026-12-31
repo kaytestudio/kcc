@@ -15,7 +15,7 @@ static ASTNode *parser_create_assignment(ASTNode *target, TokenType op, ASTNode 
 // check they would be read as ordinary names.
 static bool parser_reject_reserved(Parser *parser) {
     static const char *reserved[] = {
-        "asm", "__asm__", "__asm", "auto", "case", "default", "do", "double", "float", "goto",
+        "auto", "case", "default", "do", "double", "float", "goto",
         "inline", "register", "restrict", "short", "signed", "switch", "unsigned", NULL
     };
     if (parser->current_token.type != TOKEN_IDENTIFIER) return false;
@@ -1096,6 +1096,8 @@ ASTNode *parser_parse_statement(Parser *parser) {
             return parser_parse_while_statement(parser);
         case TOKEN_FOR:
             return parser_parse_for_statement(parser);
+        case TOKEN_ASM:
+            return parser_parse_asm_statement(parser);
         case TOKEN_BREAK:
             parser_advance(parser);
             parser_expect(parser, TOKEN_SEMICOLON);
@@ -1828,6 +1830,58 @@ ASTNode *parser_parse_while_statement(Parser *parser) {
     ASTNode *body = parser_parse_statement(parser);
 
     return ast_create_while_stmt(condition, body);
+}
+
+// asm("..."), optionally with volatile. Of the extended form only a list of
+// changed registers is accepted: no value is kept in a register between
+// statements, so it can be ignored. Operands can't, so they are an error.
+ASTNode *parser_parse_asm_statement(Parser *parser) {
+    int line = parser->current_token.line, column = parser->current_token.column;
+    parser_advance(parser);
+    parser_parse_type_qualifiers(parser);
+    parser_expect(parser, TOKEN_LPAREN);
+
+    char *code = strdup("");
+    if (!code) error_fatal("Memory allocation failed");
+    if (!parser_match(parser, TOKEN_STRING)) {
+        error_syntax(parser->current_token.line, parser->current_token.column,
+                     "Expected a string in asm");
+    }
+    while (parser_match(parser, TOKEN_STRING)) {
+        const char *text = parser->current_token.value;
+        code = realloc(code, strlen(code) + strlen(text) + 1);
+        if (!code) error_fatal("Memory allocation failed");
+        strcat(code, text);
+        parser_advance(parser);
+    }
+
+    int colons = 0;
+    while (parser_match(parser, TOKEN_COLON)) {
+        colons++;
+        parser_advance(parser);
+    }
+    while (colons == 3 && parser_match(parser, TOKEN_STRING)) {
+        parser_advance(parser);
+        if (parser_match(parser, TOKEN_COMMA)) parser_advance(parser);
+    }
+    if (colons && !parser_match(parser, TOKEN_RPAREN)) {
+        error_syntax(parser->current_token.line, parser->current_token.column,
+                     "Operands in asm are not supported");
+        while (!parser_match(parser, TOKEN_SEMICOLON) && !parser_match(parser, TOKEN_EOF)) {
+            parser_advance(parser);
+        }
+    } else {
+        parser_expect(parser, TOKEN_RPAREN);
+    }
+    parser_expect(parser, TOKEN_SEMICOLON);
+
+    ASTNode *node = ast_create_asm_stmt(code);
+    free(code);
+    if (node) {
+        node->line = line;
+        node->column = column;
+    }
+    return node;
 }
 
 ASTNode *parser_parse_for_statement(Parser *parser) {

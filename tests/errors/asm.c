@@ -1,1 +1,1 @@
-int main() { asm("nop"); return 0; }
+int main() { int x = 1; asm("nop" : "=r"(x)); return x; }

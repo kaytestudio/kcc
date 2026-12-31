@@ -68,6 +68,7 @@ typedef struct {
     bool include_system;  // Include system information macros
     KccTarget target;     // CPU and OS to generate code for
     bool compile_only;    // -c: stop after the object file
+    bool bare_metal;      // --bare-metal: generate code for no operating system
     char **include_dirs;  // -I directories
     int include_dir_count;
     char **link_args;     // -L and -l options for the linker

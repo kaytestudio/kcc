@@ -35,6 +35,7 @@ ASTNode *parser_parse_return_statement(Parser *parser);
 ASTNode *parser_parse_if_statement(Parser *parser);
 ASTNode *parser_parse_while_statement(Parser *parser);
 ASTNode *parser_parse_for_statement(Parser *parser);
+ASTNode *parser_parse_asm_statement(Parser *parser);
 
 // Expression parsing
 ASTNode *parser_parse_expression(Parser *parser);

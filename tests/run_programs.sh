@@ -69,6 +69,18 @@ for target in arm64-macos x86_64-macos arm64-linux x86_64-linux; do
     done
 done
 
+# Without an operating system: ELF files, and C names as they are
+for arch in arm64 x86_64; do
+    out="$work/bare-$arch"
+    if "$kcc" -arch $arch --bare-metal -S -o "$out" "$tests/programs/calls.c" >"$out.log" 2>&1 &&
+       grep -q '^main:' "$out.s" && ! grep -q '_main\|__TEXT\|build_version' "$out.s" &&
+       { ! command -v clang >/dev/null || clang -target $arch-none-elf -c -o "$out.o" "$out.s" 2>>"$out.log"; }; then
+        echo "ok: bare metal ($arch)"
+    else
+        fail "bare metal ($arch)"; cat "$out.log"
+    fi
+done
+
 for source in "$tests"/errors/*.c; do
     name=$(basename "$source")
     if "$kcc" -S -o "$work/error" "$source" >"$work/log" 2>&1; then fail "$name was accepted"; fi
