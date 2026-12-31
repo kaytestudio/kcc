@@ -17,4 +17,7 @@ DataType get_builtin_return_type(const char *name);
 // Check if a built-in function is variadic
 bool is_builtin_variadic(const char *name);
 
+// Get the number of named parameters of a built-in function
+int get_builtin_param_count(const char *name);
+
 #endif // BUILTINS_H

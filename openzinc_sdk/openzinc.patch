@@ -1,0 +1,431 @@
+--- a/include/ui_dsp.hpp
++++ b/include/ui_dsp.hpp
+@@ -3,2 +3,18 @@
+ //	Zinc Software Incorporated.  Pleasant Grove, Utah  USA
++
++/*       This file is a part of OpenZinc
++
++          OpenZinc is free software; you can redistribute it and/or modify it under
++          the terms of the GNU Lessor General Public License as published by
++          the Free Software Foundation, either version 3 of the License, or (at
++          your option) any later version
++
++	OpenZinc is distributed in the hope that it will be useful, but WITHOUT
++          ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++          or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser 
++          General Public License for more details.
++
++          You should have received a copy of the GNU Lessor General Public License
++	 along with OpenZinc. If not, see <http://www.gnu.org/licenses/>                          */
++
+ 
+--- a/include/ui_env.hpp
++++ b/include/ui_env.hpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //      Zinc Interface Library - UI_ENV.HPP
+@@ -15,3 +16,3 @@
+ // following define added by jdh to allow compilation under linux
+-#if defined(__linux__)
++#if defined(__linux__) && !defined(ZIL_KCC)
+ #define ZIL_LINUX
+@@ -758,2 +759,31 @@
+ 
++// --------------------------------------------------------------------------
++// ----- KCC SDK: 64-bit macOS and Linux, text mode (Curses) ----------------
++// --------------------------------------------------------------------------
++
++#if defined(ZIL_KCC)
++#       define ZIL_POSIX
++#       undef ZIL_WORD_SIZE
++#       define ZIL_WORD_SIZE 64
++#       undef ZIL_SIGNED_CHAR
++#       undef ZIL_REARRANGEARGS          // Copies a va_list byte by byte; not possible on 64-bit CPUs.
++#       if defined(ZIL_CURSES)
++#               include <curses.h>
++#               undef ZIL_SHADOW_BORDER
++#               define ZIL_STANDARD_BORDER      // Standard double/single border (text).
++                // Curses macros that hide Zinc members of the same name.
++#               undef clear
++#               undef erase
++#               undef move
++#               undef refresh
++#               undef scroll
++#               undef timeout
++#       else
++#               define ZIL_LOAD_MOTIF   // Use ZIL_MOTIF not ZIL_LOAD_MOTIF in programs.
++#       endif
++        // Standard C++ keeps a class first named inside another class local
++        // to it, so these need declaring at file level.
++        class UI_WINDOW_OBJECT;
++#endif
++
+ // ----- Compiler/Environment Default Dependencies --------------------------
+--- a/include/ui_evt.hpp
++++ b/include/ui_evt.hpp
+@@ -3,2 +3,18 @@
+ //	Zinc Software Incorporated.  Pleasant Grove, Utah  USA
++
++/*       This file is a part of OpenZinc
++
++          OpenZinc is free software; you can redistribute it and/or modify it under
++          the terms of the GNU Lessor General Public License as published by
++          the Free Software Foundation, either version 3 of the License, or (at
++          your option) any later version
++
++	OpenZinc is distributed in the hope that it will be useful, but WITHOUT
++          ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++          or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser 
++          General Public License for more details.
++
++          You should have received a copy of the GNU Lessor General Public License
++	 along with OpenZinc. If not, see <http://www.gnu.org/licenses/>                          */
++
+ 
+--- a/include/ui_gen.hpp
++++ b/include/ui_gen.hpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - UI_GEN.HPP
+@@ -3,2 +4,18 @@
+ //	Zinc Software Incorporated.  Pleasant Grove, Utah  USA
++
++/*       This file is a part of OpenZinc
++
++          OpenZinc is free software; you can redistribute it and/or modify it under
++          the terms of the GNU Lessor General Public License as published by
++          the Free Software Foundation, either version 3 of the License, or (at
++          your option) any later version
++
++	OpenZinc is distributed in the hope that it will be useful, but WITHOUT
++          ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++          or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser 
++          General Public License for more details.
++
++          You should have received a copy of the GNU Lessor General Public License
++	 along with OpenZinc. If not, see <http://www.gnu.org/licenses/>                          */
++
+ 
+@@ -766,2 +783,9 @@
+ 
++#if defined(ZIL_KCC)
++	// Standard C++ allows default arguments here, not on the friend declarations.
++	class ZIL_BIGNUM;
++	ZIL_BIGNUM &round(const ZIL_BIGNUM &number, int places = 0);
++	ZIL_BIGNUM &truncate(const ZIL_BIGNUM &number, int places = 0);
++#endif
++
+ #if defined(__ghs)
+@@ -785,4 +809,4 @@
+ 	friend ZIL_BIGNUM &floor(const ZIL_BIGNUM &number);
+-	friend ZIL_BIGNUM &round(const ZIL_BIGNUM &number, int places = 0);
+-	friend ZIL_BIGNUM &truncate(const ZIL_BIGNUM &number, int places = 0);
++	friend ZIL_BIGNUM &round(const ZIL_BIGNUM &number, int places);
++	friend ZIL_BIGNUM &truncate(const ZIL_BIGNUM &number, int places);
+ public:
+--- a/include/ui_map.hpp
++++ b/include/ui_map.hpp
+@@ -3,2 +3,18 @@
+ //	Zinc Software Incorporated.  Pleasant Grove, Utah  USA
++
++/*       This file is a part of OpenZinc
++
++          OpenZinc is free software; you can redistribute it and/or modify it under
++          the terms of the GNU Lessor General Public License as published by
++          the Free Software Foundation, either version 3 of the License, or (at
++          your option) any later version
++
++	OpenZinc is distributed in the hope that it will be useful, but WITHOUT
++          ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++          or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser 
++          General Public License for more details.
++
++          You should have received a copy of the GNU Lessor General Public License
++	 along with OpenZinc. If not, see <http://www.gnu.org/licenses/>                          */
++
+ 
+--- a/include/ui_win.hpp
++++ b/include/ui_win.hpp
+@@ -3,2 +3,18 @@
+ //	Zinc Software Incorporated.  Pleasant Grove, Utah  USA
++
++/*       This file is a part of OpenZinc
++
++          OpenZinc is free software; you can redistribute it and/or modify it under
++          the terms of the GNU Lessor General Public License as published by
++          the Free Software Foundation, either version 3 of the License, or (at
++          your option) any later version
++
++	OpenZinc is distributed in the hope that it will be useful, but WITHOUT
++          ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++          or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser 
++          General Public License for more details.
++
++          You should have received a copy of the GNU Lessor General Public License
++	 along with OpenZinc. If not, see <http://www.gnu.org/licenses/>                          */
++
+ 
+--- a/src/d_print.cpp
++++ b/src/d_print.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ // D_PRINT.CPP - Printer display class.
+@@ -979,3 +980,3 @@
+ 		{
+-			for (i = 0; i < tWidth; i++)
++			for (int i = 0; i < tWidth; i++)
+ 				fprintf(_outputFile, "f");
+@@ -1285,3 +1286,4 @@
+ 				int index = lineWidth;
+-				for (ZIL_ICHAR *space = ptr; *space != ' ' && *space != '-' &&
++				ZIL_ICHAR *space;
++				for (space = ptr; *space != ' ' && *space != '-' &&
+ 					index; space--, index--)
+--- a/src/d_title.cpp
++++ b/src/d_title.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - D_TITLE.CPP
+@@ -196,3 +197,4 @@
+ 			parent->Event(UI_EVENT(S_CREATE));
+-		for (UI_WINDOW_OBJECT *object = this; object && object->Previous();
++		UI_WINDOW_OBJECT *object;
++		for (object = this; object && object->Previous();
+ 			object = object->Previous())
+--- a/src/d_win.cpp
++++ b/src/d_win.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - D_WIN.CPP
+@@ -378,3 +379,3 @@
+ 					{
+-						for (UI_WINDOW_OBJECT *object = First()->parent; object;
++						for (object = First()->parent; object;
+ 							object = object->parent)
+--- a/src/i_curses.cpp
++++ b/src/i_curses.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - I_CURSES.CPP
+@@ -342,2 +343,6 @@
+ 	}
++#if defined(ZIL_KCC)
++	if (ch == 0x7F)		// Sent by most of today's Backspace keys.
++		ch = KEY_BACKSPACE;
++#endif
+ 	if (ch == ALT_KEY)
+--- a/src/m_button.cpp
++++ b/src/m_button.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - M_BUTTON.CPP
+@@ -35,3 +36,3 @@
+ // button's.
+-#if defined(_SUNOS4) || defined(_IBM_RS6000) || defined(__DVX__) || defined(__sgi) || defined(__DECCXX) || defined(__linux__)
++#if defined(_SUNOS4) || defined(_IBM_RS6000) || defined(__DVX__) || defined(__sgi) || defined(__DECCXX) || defined(__linux__) || defined(ZIL_KCC)
+ #	define PIXMAP_BUG
+--- a/src/m_dsp.cpp
++++ b/src/m_dsp.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - M_DSP.CPP
+@@ -260,2 +261,11 @@
+ 
++#if defined(ZIL_KCC)
++	// Motif can't be started twice: its caches outlive a closed connection.
++	// So zinc_open() after zinc_close() gets the same connection again.
++	static XtAppContext firstContext;
++	static Widget firstShell;
++	appContext = firstContext;
++	topShell = firstShell;
++	if (!topShell)
++#endif
+ 	topShell = XtAppInitialize(&appContext, _appClass, options, numOptions,
+@@ -273,2 +283,6 @@
+ 		return;
++#if defined(ZIL_KCC)
++	firstContext = appContext;
++	firstShell = topShell;
++#endif
+ 
+@@ -444,3 +458,3 @@
+ 		XmNdefaultFontList, &fontList[FNT_SYSTEM_FONT],
+-		0);
++		ZIL_NULLP(void));
+ 	int i;
+@@ -477,2 +491,38 @@
+ 		}
++#	if defined(ZIL_KCC)
++	// Motif 2.3 has no default font list: use Zinc's own font resources.
++	const char *fontName[3];
++	fontName[FNT_SMALL_FONT] = app_data.small_font;
++	fontName[FNT_DIALOG_FONT] = app_data.dialog_font;
++	fontName[FNT_SYSTEM_FONT] = app_data.system_font;
++	static XFONT firstTable[ZIL_MAXFONTS];
++	memcpy(fontTable, firstTable, sizeof(fontTable));
++	for (i = 0; i < 3 && !firstTable[0].fontStruct; i++)
++	{
++		XFontStruct *font = XLoadQueryFont(xDisplay, fontName[i]);
++		if (!font && !fontTable[i].fontStruct)
++			font = XLoadQueryFont(xDisplay, "fixed");
++		if (font)
++		{
++			fontTable[i].fontStruct = font;
++			fontTable[i].fontList = XmFontListCreate(font, XmSTRING_DEFAULT_CHARSET);
++		}
++		if (!fontTable[i].fontStruct)
++		{
++			fprintf(stderr, "Error: Unable to load a font.\n");
++			exit(1);
++		}
++	}
++	for (i = 3; i < ZIL_MAXFONTS; i++)
++		if (!fontTable[i].fontStruct)
++			fontTable[i] = fontTable[FNT_SYSTEM_FONT];
++	memcpy(firstTable, fontTable, sizeof(fontTable));
++	XSetFont(xDisplay, xGC, fontTable[FNT_DIALOG_FONT].fontStruct->fid);
++	// For the dialogs Motif makes by itself.
++	XtVaSetValues(topShell,
++		XmNtextFontList, fontTable[FNT_SYSTEM_FONT].fontList,
++		XmNlabelFontList, fontTable[FNT_SYSTEM_FONT].fontList,
++		XmNbuttonFontList, fontTable[FNT_SYSTEM_FONT].fontList,
++		ZIL_NULLP(void));
++#	endif
+ 	strcpy(codeSet, _codeSet);
+@@ -517,2 +567,5 @@
+ 	XCloseIM(XIMOfIC(ic));
++#endif
++#if defined(ZIL_KCC)
++	XSync(xDisplay, False);	// Takes the closed windows off the screen.
+ #endif
+--- a/src/m_error1.cpp
++++ b/src/m_error1.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - M_ERROR.CPP
+@@ -48,3 +49,3 @@
+ 		(cStruct->reason == XmCR_UNMAP && _returnValue == WOS_UNANSWERED))
+-		_returnValue = (UIS_STATUS) (int) client;
++		_returnValue = (UIS_STATUS) (long) client;
+ 	XtPopdown(XtParent(w));
+--- a/src/m_hlist.cpp
++++ b/src/m_hlist.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - M_HLIST.CPP
+@@ -73,3 +74,3 @@
+ 
+-#if defined(ZIL_LINUX)
++#if defined(ZIL_LINUX) || defined(ZIL_KCC)
+ 
+@@ -188,3 +189,4 @@
+ 				XmNnumChildren, &numChildren, ZIL_NULLP(void));
+-			Dimension childX, childWidth;
++			Position childX = 0;
++			Dimension childWidth = 0;
+ 			if (numChildren)
+--- a/src/m_intl.cpp
++++ b/src/m_intl.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - M_INTL.CPP
+@@ -90,3 +91,3 @@
+ 	// This is really a DOS call, see d_intl.cpp.
+-#elif defined(__linux__)
++#elif defined(__linux__) || defined(ZIL_KCC)
+ 	//need to look into internationalization in linux
+--- a/src/m_sys.cpp
++++ b/src/m_sys.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - M_SYS.CPP
+@@ -34,2 +35,4 @@
+ 
++void UserButtonCallback(Widget, XtPointer client, XtPointer);
++
+ // ----- UIW_SYSTEM_BUTTON ------------------------------------------------
+@@ -58,3 +61,2 @@
+ 			Atom motifMessages = 0, zincProtocol = 0;
+-			XtCallbackProc UserButtonCallback;
+ 			int userButtonCount;
+--- a/src/m_vlist.cpp
++++ b/src/m_vlist.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - M_VLIST.CPP
+@@ -66,3 +67,3 @@
+ 
+-#if defined(ZIL_LINUX)
++#if defined(ZIL_LINUX) || defined(ZIL_KCC)
+ 
+--- a/src/m_win2.cpp
++++ b/src/m_win2.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - M_WIN2.CPP
+@@ -330,3 +331,3 @@
+ 			UI_WINDOW_OBJECT *root;
+-			for (UI_WINDOW_OBJECT *root = this; root->parent; root = root->parent)
++			for (root = this; root->parent; root = root->parent)
+ 				if (FlagSet(root->woAdvancedFlags, WOAF_TEMPORARY))
+@@ -1206,3 +1207,3 @@
+ 		{
+-			memcpy(hotChar, hotChar + 1, strlen(hotChar) * sizeof(ZIL_ICHAR));
++			memmove(hotChar, hotChar + 1, strlen(hotChar) * sizeof(ZIL_ICHAR));
+ 		}
+--- a/src/z_app.cpp
++++ b/src/z_app.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - Z_APP.CPP
+@@ -263,3 +264,5 @@
+ 	delete searchPath;
++#if !defined(ZIL_KCC)	// Made once per process: zinc_open() can be called again.
+ 	delete defaultCharMap;
++#endif
+ #if defined(ZIL_MSWINDOWS)
+@@ -311,2 +314,3 @@
+ 
++#if !defined(ZIL_KCC)	// See z_main.cpp.
+ void UI_APPLICATION::LinkMain(void)
+@@ -346 +350,2 @@
+ }
++#endif
+--- a/src/z_event.cpp
++++ b/src/z_event.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //	Zinc Interface Library - Z_EVENT.CPP
+@@ -226,2 +227,9 @@
+ #elif defined(ZIL_XT)
++#if defined(ZIL_KCC)
++			// A timer that is due (such as the blinking cursor's) also counts
++			// as pending, but XtAppNextEvent() then waits for an X event.
++			XtInputMask pending;
++			while (((pending = XtAppPending(display->appContext)) & ~XtIMXEvent) != 0)
++				XtAppProcessEvent(display->appContext, pending & ~XtIMXEvent);
++#endif
+ 			if ((!FlagSet(flags, Q_NO_BLOCK) && !queueBlock.First()) ||
+@@ -301,5 +309,5 @@
+ 		{
+-		  // Sleep for up to 1 second only if there aren't any events
+-		  // in the queue
+-			sleep(0);
++			// Rest briefly only if there aren't any events in the queue,
++			// so that waiting for a key doesn't use a whole processor.
++			usleep(10000);
+ 		}
+--- a/src/z_stdarg.cpp
++++ b/src/z_stdarg.cpp
+@@ -1 +1,2 @@
++// Changed for the KCC SDK, 2026: see openzinc_sdk/README.md.
+ //      Zinc Interface Library - Z_STDARG.CPP
+@@ -14,2 +15,5 @@
+ #include "z_stdarg.hpp"
++
++#if defined(ZIL_REARRANGEARGS) || !defined(ZIL_KCC)
++
+ 
+@@ -311 +315,2 @@
+ }
++#endif

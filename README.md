@@ -1,36 +1,38 @@
-````markdown
-/*!
-\mainpage KCC - The Kayte C Compiler
-\tableofcontents
-*/
-
 # KCC - The Kayte C Compiler
 
-KCC is a simple, modular C and Objective-C compiler built from the ground up in C.  
-It is designed as an educational tool for exploring the entire compilation pipeline,  
-from preprocessing and lexical analysis to parsing, Abstract Syntax Tree (AST) generation,  
+KCC is a simple, modular C and Objective-C compiler built from the ground up in C.
+It is designed as an educational tool for exploring the entire compilation pipeline,
+from preprocessing and lexical analysis to parsing, Abstract Syntax Tree (AST) generation,
 and native assembly code generation.
 
-The compiler is cross-platform, generating native assembly for both **Apple Silicon (ARM64)**  
-and **Intel/AMD (x86-64)** architectures.
+The compiler is cross-platform, generating native assembly for **Apple Silicon (ARM64)**
+and **Intel/AMD (x86-64)** hosts, and cross-compiling for retro console targets:
+the **Sega Saturn** (SH-2) and **Sega Dreamcast** (SH-4).
 
 ---
 
 ## Features & Current Status
 
-KCC is under active development.  
-The core C compiler is functional, with a growing set of advanced features  
-and experimental support for Objective-C.
+KCC is under active development.
+The core C compiler is functional, with a growing set of advanced features,
+retro console targets, and experimental support for Objective-C.
 
 ### ✅ Core Compiler Features
 
-- **Cross-Platform Code Generation**: Generates assembly for ARM64 and x86-64 architectures.
+- **Cross-Platform Code Generation**: Generates assembly for ARM64 and x86-64 host architectures.
 - **Complete Frontend**: Features a robust preprocessor, lexer, and a recursive descent parser.
 - **Abstract Syntax Tree (AST)**: Builds a comprehensive AST to represent the source code's structure.
 - **Symbol Table**: Manages variable scoping, function signatures, and complex type tracking.
-- **Control Flow**: Full support for `if`/`else`, `while`, and `for` statements.
+- **Control Flow**: Full support for `if`/`else`, `while`, `for`, and `switch` statements.
 - **Expressions**: Correctly handles arithmetic, comparison, logical, and unary operators according to standard precedence.
 - **Variables & Functions**: Full support for declarations, assignments, parameter passing, and function calls.
+- **Storage Classes & Qualifiers**: `static`, `extern`, `const`, and `volatile`.
+
+### 🎮 Retro Console Targets
+
+- **Sega Saturn (SH-2)**: Dedicated `main_saturn.c` entry point, SH-2 code generator, instruction set, optimizer, and register allocator (`src/sh2_*`), plus Saturn runtime/hardware support (SCU, SCSP, SMPC, VDP1/VDP2, CD block) in `src/` and `include/`. Ships a Saturn SDK (`saturn_sdk/`) with startup code (`crt0.S`, `saturn_sr0.S`) and a linker script (`saturn.ld`).
+- **Sega Dreamcast (SH-4)**: Dedicated `main_dreamcast.c` entry point, SH-4 code generator, instruction set, optimizer, and register allocator (`src/sh4_*`), plus Dreamcast runtime/hardware support (AICA, GD-ROM, Maple, PowerVR, VMU) in `include/`. Ships a Dreamcast SDK (`dreamcast_sdk/`).
+- **Cross-compiler toolchains**: CMake can build GCC-based `sh-elf` cross-toolchains for SH-2 and SH-4 from source (see `toolchain/gcc-sh2/`, `toolchain/gcc-sh4/`, and `sh2_build.sh`).
 
 ### 🆕 Advanced Type System
 
@@ -85,36 +87,106 @@ cd kcc
 # Create a build directory
 mkdir build && cd build
 
-# Configure with CMake
-cmake .. -DCMAKE_BUILD_TYPE=Release
+# Configure with CMake (host build: ARM64/x86-64)
+cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_GCC_SH2=OFF
 
 # Compile the project
 make
 
 # Run tests (optional)
 make test_all
-````
+```
+
+The compiler is written to `build/bin/kcc`. On macOS, add
+`"-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"` to build one kcc that runs on both
+Apple Silicon and Intel Macs.
+
+### Choosing the CPU: ARM64 or Intel
+
+Any kcc build can generate code for either CPU. The default is the machine kcc runs on.
+
+```bash
+./bin/kcc -arch arm64  -o hello-arm ../examples/teste.c
+./bin/kcc -arch x86_64 -o hello-intel ../examples/teste.c
+
+# Assembly only, also for the other operating system
+./bin/kcc --target=x86_64-linux -S -o demo ../examples/multiarch_demo.c
+```
+
+`tests/run_programs.sh bin/kcc` compiles and runs the programs in `tests/programs`
+for each CPU and compares the results with the system compiler's.
+
+### What the ARM64/x86-64 compiler accepts
+
+- `int`, `char`, `long` (and `long long`), `void`, pointers, one-dimensional arrays, `const`
+- Functions, prototypes, recursion, calls to the C library including `printf`
+- `if`, `while`, `for`, `break`, `continue`, `return`; all operators except `&=`, `|=`, `^=`, `<<=`, `>>=` and the comma operator
+- Casts, `sizeof(type)`, global variables, string and character literals
+- `#define` without parameters, `#if`/`#ifdef`/`#elif`/`#else`, `#include "file"`; system headers are skipped
+
+Not yet supported, and reported as errors: `struct`, `union`, `enum` and `typedef` in use,
+`switch`, `do`, `goto`, `float`, `double`, `short`, `unsigned`, function pointers,
+multi-dimensional arrays, macros with parameters, inline assembly, and Objective-C.
+
+### Windows with OpenZinc
+
+With `-DBUILD_OPENZINC=ON` the build also downloads OpenZinc and builds it in `~/.kcc/openzinc`: a library for windows, menus, buttons and text fields in the terminal, for both CPUs. With `-DBUILD_OPENZINC_MOTIF=ON` it also makes a graphical version for X11 (XQuartz on macOS). See [`openzinc_sdk/README.md`](openzinc_sdk/README.md).
+
+```bash
+./bin/kcc -I ~/.kcc/openzinc/include -L ~/.kcc/openzinc/lib -lopenzinc -lncurses -lc++ -o demo ../examples/openzinc_demo.c
+./demo
+```
+
+### Building for Sega Saturn or Dreamcast
+
+Saturn (SH-2) and Dreamcast (SH-4) support are separate CMake targets, each with their
+own entry point and optional cross-toolchain build. From the `build` directory:
+
+```bash
+# Configure for Sega Saturn (SH-2)
+cmake .. -DKCC_TARGET_SATURN=ON
+
+# Configure for Sega Dreamcast (SH-4)
+cmake .. -DKCC_TARGET_DREAMCAST=ON
+
+make
+```
+
+Useful CMake options (see `CMakeLists.txt` for the full list):
+
+| Option                  | Default | Description                                     |
+|--------------------------|---------|--------------------------------------------------|
+| `KCC_TARGET_SATURN`      | `OFF`   | Build KCC targeting the Sega Saturn (SH-2)        |
+| `KCC_SATURN_DUAL_CPU`    | `OFF`   | Enable dual SH-2 CPU support                      |
+| `KCC_TARGET_DREAMCAST`   | `OFF`   | Build KCC targeting the Sega Dreamcast (SH-4)     |
+| `KCC_DREAMCAST_VMU`      | `ON`    | Enable VMU (Visual Memory Unit) support           |
+| `BUILD_SATURN_TOOLS`     | `ON`    | Build Saturn SDK tools (e.g. IPMaker)             |
+| `BUILD_OPENZINC`         | `OFF`   | Download and build the OpenZinc SDK library       |
+| `BUILD_OPENZINC_MOTIF`   | `OFF`   | Also build its graphical version (X11 and Motif)  |
+| `BUILD_GCC_SH2`          | `ON`    | Build the `sh-elf` GCC cross-compiler for SH-2    |
+| `BUILD_GCC_SH4`          | `OFF`   | Build the `sh-elf` GCC cross-compiler for SH-4    |
 
 ### Usage Examples
 
 ```bash
 # Compile a C file into an executable named 'a.out'
-./kcc ../examples/test.c
+./bin/kcc ../examples/hello.c
 
 # Specify an output file name
-./kcc ../examples/test.c -o my_program
+./bin/kcc ../examples/hello.c -o my_program
 
 # Enable verbose output to view compilation stages
-./kcc -v ../examples/test.c
+./bin/kcc -v ../examples/hello.c
 
 # Run the preprocessor only
-./kcc -E ../examples/test.c
-
-# Enable runtime bounds checking for arrays
-./kcc -bounds-check ../examples/array_program.c
+./bin/kcc -E ../examples/hello.c
 
 # Debug mode: print tokens and the AST
-./kcc -d ../examples/test.c
+./bin/kcc -d ../examples/hello.c
+
+# Show version and help
+./bin/kcc --version
+./bin/kcc --help
 ```
 
 ---
@@ -218,14 +290,34 @@ kcc/
 │   ├── codegen.h
 │   ├── lexer.h
 │   ├── parser.h
+│   ├── sh2_*.h            # Saturn (SH-2) codegen headers
+│   ├── sh4_*.h            # Dreamcast (SH-4) codegen headers
+│   ├── saturn_*.h         # Saturn hardware (SCU, SCSP, SMPC, VDP1/VDP2, CD)
+│   ├── dreamcast_*.h      # Dreamcast hardware (AICA, GD-ROM, Maple, PVR, VMU)
 │   └── ...
 ├── src/
-│   ├── main.c
+│   ├── main.c             # Host (ARM64/x86-64) entry point
+│   ├── main_saturn.c      # Sega Saturn entry point
+│   ├── main_dreamcast.c   # Sega Dreamcast entry point
 │   ├── ast.c
 │   ├── codegen.c
+│   ├── host_codegen.c     # ARM64 and x86-64 code generator
+│   ├── multiarch_codegen.c
+│   ├── sh2_*.c            # SH-2 codegen, optimizer, register allocator
+│   ├── sh4_*.c            # SH-4 codegen, optimizer, register allocator
+│   ├── saturn_*.c/.S      # Saturn runtime & hardware drivers
+│   ├── dreamcast_runtime.c
 │   ├── lexer.c
 │   ├── parser.c
 │   └── ...
+├── saturn_sdk/            # Sega Saturn SDK (crt0, linker script, sources)
+├── dreamcast_sdk/         # Sega Dreamcast SDK
+├── openzinc_sdk/          # Windows for ARM64/x86-64 programs
+├── toolchain/
+│   ├── gcc-sh2/           # sh-elf GCC cross-toolchain build (SH-2)
+│   └── gcc-sh4/           # sh-elf GCC cross-toolchain build (SH-4)
+├── stdlib/
+├── macros/                # Platform macro headers (apple, linux, android, posix, psx)
 ├── tests/
 └── examples/
 ```
@@ -242,7 +334,15 @@ kcc/
 * [x] Implement `switch` statements.
 * [x] Add support for `const` and `volatile` qualifiers.
 * [x] Add support for `static` and `extern` storage classes.
-* [x] Add support for `semantic`
+* [x] Add support for semantic analysis.
+
+### Retro Console Targets
+
+* [x] Sega Saturn (SH-2) code generator, runtime, and SDK integration.
+* [x] Sega Dreamcast (SH-4) code generator, runtime, and SDK integration.
+* [x] Optional in-tree `sh-elf` GCC cross-toolchain builds for SH-2/SH-4.
+* [ ] Dual SH-2 CPU (Saturn master/slave) codegen support.
+* [ ] Expand hardware driver coverage (VDP1/VDP2, PowerVR, AICA, Maple).
 
 ### In Progress (Objective-C)
 
@@ -259,16 +359,16 @@ kcc/
 ### Future Work (Compiler Internals)
 
 * [ ] Optimization passes (constant folding, dead code elimination).
-* [X] Improve standard library integration (`printf`, `malloc`, etc.).
+* [x] Improve standard library integration (`printf`, `malloc`, etc.).
 * [ ] Enhance error reporting.
-* [X] Comprehensive test suite.
+* [x] Comprehensive test suite.
 
 ---
 
 ## Known Limitations
 
 * Objective-C support is **highly experimental**.
-* No optimizations performed.
+* No general optimizations performed on host targets (SH-2/SH-4 have dedicated optimizer passes).
 * Limited standard library support.
 * Preprocessor lacks complex macro handling.
 * Inline assembly not supported.
@@ -277,19 +377,19 @@ kcc/
 
 ## Contributing
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. In short:
+
 1. **Lexer**: Add token types in `include/lexer.h`, logic in `src/lexer.c`.
 2. **Parser**: Add grammar rules in `src/parser.c`.
 3. **AST**: Extend `include/ast.h` and `src/ast.c`.
-4. **Code Generator**: Add ARM64/x86-64 support in `src/codegen.c`.
+4. **Code Generator**: Add ARM64/x86-64 support in `src/host_codegen.c`, or SH-2/SH-4 support in `src/sh2_codegen.c` / `src/sh4_codegen.c`.
 5. **Tests**: Write unit tests in `tests/`.
+
+Please also review the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ---
 
 ## License
 
 This project is open source.
-See the `LICENSE` file for details.
-
-```
-
----
+See the `License` file for details.

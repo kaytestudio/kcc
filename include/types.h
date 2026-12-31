@@ -211,7 +211,11 @@ typedef enum {
     // ARC-specific keywords
     TOKEN_BRIDGE,           // __bridge
     TOKEN_BRIDGE_RETAINED,  // __bridge_retained
-    TOKEN_BRIDGE_TRANSFER  // __bridge_transfer
+    TOKEN_BRIDGE_TRANSFER, // __bridge_transfer
+
+    TOKEN_MULTIPLY_ASSIGN, // *=
+    TOKEN_DIVIDE_ASSIGN,   // /=
+    TOKEN_MODULO_ASSIGN    // %=
 
 } TokenType;
 
@@ -478,6 +482,13 @@ struct ASTNode {
     int line;
     int column;
 
+    // Declarator details for variables, parameters and function return types
+    int pointer_depth;           // number of '*'
+    bool is_array;               // declared with []
+    int array_size;              // element count, 0 when written as []
+    bool is_static;
+    bool is_variadic;            // function takes "..."
+
     // Add ARC metadata
     ARCInfo arc_info;
 
@@ -600,8 +611,11 @@ struct ASTNode {
         } string;
 
         struct {
-            char *variable;
+            char *variable;              // name when the target is a plain variable, else ""
             struct ASTNode *value;
+            struct ASTNode *target;      // what is assigned to
+            TokenType op;                // operator of a compound assignment, else TOKEN_UNKNOWN
+            bool is_postfix;             // x++ / x--: the value is the old one
         } assignment;
 
         // Objective-C specific nodes
@@ -802,6 +816,23 @@ typedef struct Parser {
     bool objc_mode;              // Enable Objective-C parsing
 } Parser;
 
+/** CPU that kcc generates code for */
+typedef enum {
+    KCC_ARCH_ARM64,
+    KCC_ARCH_X86_64
+} KccArch;
+
+/** Operating system that kcc generates code for */
+typedef enum {
+    KCC_PLATFORM_MACOS,
+    KCC_PLATFORM_LINUX
+} KccPlatform;
+
+typedef struct {
+    KccArch arch;
+    KccPlatform platform;
+} KccTarget;
+
 /**
  * @brief CodeGenerator structure
  */
@@ -811,6 +842,9 @@ typedef struct CodeGenerator {
     int temp_counter;
     bool objc_mode;              // Enable Objective-C code generation
     SymbolTable *symbol_table;   // Now properly forward declared
+    KccTarget target;            // CPU and OS to generate code for
+    int scope_start;             // first local of the innermost scope
+    struct HostState *host;      // private to host_codegen.c
 } CodeGenerator;
 
 // Utility function declarations
@@ -874,7 +908,8 @@ typedef enum {
  */
 typedef struct ConditionalState {
     ConditionalType type;
-    bool condition_met;
+    bool condition_met;          // a branch of this #if has been taken
+    bool active;                 // the current branch is being compiled
     bool else_taken;
     int line_number;
 } ConditionalState;

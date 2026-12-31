@@ -31,11 +31,19 @@ typedef struct Preprocessor {
     char *current_file;
     int current_line;
     bool skip_lines;
+    bool has_errors;
+
+    // Directories given with -I (not owned)
+    const char **include_dirs;
+    int include_dir_count;
 } Preprocessor;
 
 // Preprocessor creation and destruction
 Preprocessor *preprocessor_create(void);
 void preprocessor_destroy(Preprocessor *preprocessor);
+
+// Define the macros that identify the CPU and OS being compiled for
+void preprocessor_set_target(Preprocessor *pp, KccTarget target);
 
 // Main preprocessing functions
 char *preprocessor_process_file(Preprocessor *pp, const char *filename);

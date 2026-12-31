@@ -1,0 +1,79 @@
+#!/bin/bash
+# Compiles tests/programs with kcc for each CPU this machine can run and checks
+# that the output and exit code match the system compiler's. Also checks that
+# every file in tests/errors is rejected.
+#
+# Usage: run_programs.sh <path to kcc>
+
+kcc=$1
+tests=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d) || exit 1
+trap 'rm -rf "$work"' EXIT
+failures=0
+
+fail() { echo "FAIL: $*"; failures=$((failures + 1)); }
+
+if [ "$(uname -s)" = Darwin ]; then
+    archs="x86_64"
+    [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && archs="arm64 x86_64"
+    if [ "$archs" != x86_64 ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+        echo "Rosetta is not installed: x86_64 programs are not tested"
+        archs="arm64"
+    fi
+else
+    archs=$(uname -m)
+fi
+
+for arch in $archs; do
+    if [ "$(uname -s)" = Darwin ]; then cc="clang -arch $arch"; else cc=cc; fi
+    for source in "$tests"/programs/*.c; do
+        name=$(basename "$source" .c)
+        out="$work/$name-$arch"
+        $cc -w -o "$out.ref" "$source" || { fail "$name ($arch): system compiler"; continue; }
+        "$kcc" -arch "$arch" -o "$out" "$source" >"$out.log" 2>&1 || {
+            fail "$name ($arch): kcc"; cat "$out.log"; continue; }
+        (cd "$work" && "$out.ref" >"$out.expected"; echo "exit $?" >>"$out.expected")
+        (cd "$work" && "$out" >"$out.actual"; echo "exit $?" >>"$out.actual")
+        if diff "$out.expected" "$out.actual"; then echo "ok: $name ($arch)"; else fail "$name ($arch): output"; fi
+    done
+
+    # Calls must follow the platform's ABI: link kcc's code with the system
+    # compiler's, in both directions.
+    sed -e 's/many_extern/unused/; s/int many(/int many_extern(/; /^int main/,$d' \
+        "$tests/programs/calls.c" >"$work/helper.c"
+    sed -e 's/^#ifdef KCC_TEST_HELPER/#if 1/' "$tests/programs/calls.c" >"$work/caller.c"
+    abi="$work/abi-$arch"
+    if "$kcc" -arch "$arch" -c -o "$abi-helper-kcc.o" "$work/helper.c" >"$abi.log" 2>&1 &&
+       "$kcc" -arch "$arch" -c -o "$abi-caller-kcc.o" "$work/caller.c" >>"$abi.log" 2>&1 &&
+       $cc -w -c -o "$abi-helper-cc.o" "$work/helper.c" &&
+       $cc -w -c -o "$abi-caller-cc.o" "$work/caller.c"; then
+        for pair in "cc cc" "kcc cc" "cc kcc" "kcc kcc"; do
+            set -- $pair
+            $cc -o "$abi-$1-$2" "$abi-caller-$1.o" "$abi-helper-$2.o" && "$abi-$1-$2" >"$abi-$1-$2.txt"
+            if [ -s "$abi-cc-cc.txt" ] && diff "$abi-cc-cc.txt" "$abi-$1-$2.txt"; then
+                echo "ok: $1 calling $2 ($arch)"
+            else
+                fail "$1 calling $2 ($arch)"
+            fi
+        done
+    else
+        fail "abi ($arch)"; cat "$abi.log"
+    fi
+done
+
+# Every target must at least generate assembly
+for target in arm64-macos x86_64-macos arm64-linux x86_64-linux; do
+    for source in "$tests"/programs/*.c; do
+        "$kcc" --target=$target -S -o "$work/$target" "$source" >"$work/log" 2>&1 ||
+            { fail "$(basename "$source") ($target)"; cat "$work/log"; }
+    done
+done
+
+for source in "$tests"/errors/*.c; do
+    name=$(basename "$source")
+    if "$kcc" -S -o "$work/error" "$source" >"$work/log" 2>&1; then fail "$name was accepted"; fi
+    grep -qi "error" "$work/log" || fail "$name: no error message"
+done
+
+if [ $failures -ne 0 ]; then echo "$failures failed"; exit 1; fi
+echo "All programs passed"

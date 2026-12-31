@@ -31,6 +31,12 @@ static const struct {
     {"struct", TOKEN_STRUCT},
     {"union", TOKEN_UNION},
     {"enum", TOKEN_ENUM},
+    {"long", TOKEN_LONG},
+    {"sizeof", TOKEN_SIZEOF},
+    {"const", TOKEN_CONST},
+    {"volatile", TOKEN_VOLATILE},
+    {"static", TOKEN_STATIC},
+    {"extern", TOKEN_EXTERN},
     {NULL, TOKEN_UNKNOWN}
 };
 
@@ -66,6 +72,11 @@ void lexer_destroy(Lexer *lexer) {
 static char current_char(Lexer *lexer) {
     if (lexer->pos >= lexer->input_length) return '\0';
     return lexer->input[lexer->pos];
+}
+
+static char peek_char(Lexer *lexer) {
+    if (lexer->pos + 1 >= lexer->input_length) return '\0';
+    return lexer->input[lexer->pos + 1];
 }
 
 static void advance(Lexer *lexer) {
@@ -132,7 +143,8 @@ static Token read_number(Lexer *lexer) {
     char buffer[64];
     int i = 0;
     
-    while (isdigit(current_char(lexer)) && i < 63) {
+    // Letters are kept so that 0x1F works and 12abc is reported by the parser
+    while (isalnum(current_char(lexer)) && i < 63) {
         buffer[i++] = current_char(lexer);
         advance(lexer);
     }
@@ -153,22 +165,65 @@ static Token read_string(Lexer *lexer) {
     
     advance(lexer); // skip opening quote
     
-    char buffer[1024];
-    int i = 0;
-    
-    while (current_char(lexer) != '"' && current_char(lexer) != '\0' && i < 1023) {
-        buffer[i++] = current_char(lexer);
+    // The raw text is kept; escapes are decoded when code is generated.
+    size_t start = lexer->pos;
+    while (current_char(lexer) != '"' && current_char(lexer) != '\n' && current_char(lexer) != '\0') {
+        if (current_char(lexer) == '\\') advance(lexer);
         advance(lexer);
     }
-    buffer[i] = '\0';
-    
+    token.value = strndup(lexer->input + start, lexer->pos - start);
+
     if (current_char(lexer) == '"') {
         advance(lexer); // skip closing quote
+    } else {
+        token.type = TOKEN_UNKNOWN; // unterminated
     }
-    
-    token.value = strdup(buffer);
     return token;
 }
+
+// Reads a character constant; the value is in literal.int_value
+static Token read_char(Lexer *lexer) {
+    Token token;
+    memset(&token, 0, sizeof(Token));
+    token.type = TOKEN_UNKNOWN;
+    token.line = lexer->line;
+    token.column = lexer->column;
+
+    char text[16], decoded[16];
+    int i = 0;
+    advance(lexer); // skip opening quote
+    while (current_char(lexer) != '\'' && current_char(lexer) != '\n' &&
+           current_char(lexer) != '\0' && i < 15) {
+        if (current_char(lexer) == '\\' && i < 14) {
+            text[i++] = '\\';
+            advance(lexer);
+        }
+        text[i++] = current_char(lexer);
+        advance(lexer);
+    }
+    text[i] = '\0';
+    token.value = strdup(text);
+    if (current_char(lexer) == '\'' && codegen_decode_string(text, decoded) == 1) {
+        advance(lexer); // skip closing quote
+        token.type = TOKEN_CHAR;
+        token.literal.int_value = decoded[0];
+    }
+    return token;
+}
+
+static const struct {
+    const char *text;
+    TokenType type;
+} operators[] = {
+    {"==", TOKEN_EQUAL},         {"!=", TOKEN_NOT_EQUAL},
+    {"<=", TOKEN_LESS_EQUAL},    {">=", TOKEN_GREATER_EQUAL},
+    {"&&", TOKEN_AND},           {"||", TOKEN_OR},
+    {"<<", TOKEN_LEFT_SHIFT},    {">>", TOKEN_RIGHT_SHIFT},
+    {"++", TOKEN_INCREMENT},     {"--", TOKEN_DECREMENT},
+    {"+=", TOKEN_PLUS_ASSIGN},   {"-=", TOKEN_MINUS_ASSIGN},
+    {"*=", TOKEN_MULTIPLY_ASSIGN}, {"/=", TOKEN_DIVIDE_ASSIGN},
+    {"%=", TOKEN_MODULO_ASSIGN}, {"->", TOKEN_ARROW},
+};
 
 Token lexer_next_token(Lexer *lexer) {
     Token token;
@@ -185,8 +240,28 @@ Token lexer_next_token(Lexer *lexer) {
         
         char c = current_char(lexer);
 
+        if (c == '\0') break;
+
+        // "#line N" from the preprocessor: the next line is N + 1
+        if (c == '#' && lexer->column == 1 && strncmp(lexer->input + lexer->pos, "#line ", 6) == 0) {
+            int line = atoi(lexer->input + lexer->pos + 6);
+            while (current_char(lexer) != '\0' && current_char(lexer) != '\n') {
+                advance(lexer);
+            }
+            lexer->line = line;
+            continue;
+        }
+
+        // Handle single-line comments
+        if (c == '/' && peek_char(lexer) == '/') {
+            while (current_char(lexer) != '\0' && current_char(lexer) != '\n') {
+                advance(lexer);
+            }
+            continue;
+        }
+
         // Handle multi-line comments
-        if (c == '/' && current_char(lexer) == '*') {
+        if (c == '/' && peek_char(lexer) == '*') {
             advance(lexer); // skip '/'
             advance(lexer); // skip '*'
             while (current_char(lexer) != '\0') {
@@ -248,7 +323,22 @@ Token lexer_next_token(Lexer *lexer) {
         if (c == '"') {
             return read_string(lexer);
         }
-        
+
+        if (c == '\'') {
+            return read_char(lexer);
+        }
+
+        // Two-character operators
+        for (size_t i = 0; i < sizeof(operators) / sizeof(operators[0]); i++) {
+            if (c == operators[i].text[0] && peek_char(lexer) == operators[i].text[1]) {
+                advance(lexer);
+                advance(lexer);
+                token.type = operators[i].type;
+                token.value = strdup(operators[i].text);
+                return token;
+            }
+        }
+
         advance(lexer);
         token.value = malloc(2);
         token.value[0] = c;
@@ -350,6 +440,27 @@ const char *token_type_to_string(TokenType type) {
         case TOKEN_STRUCT: return "STRUCT";
         case TOKEN_UNION: return "UNION";
         case TOKEN_ENUM: return "ENUM";
+        case TOKEN_LESS: return "LESS";
+        case TOKEN_GREATER: return "GREATER";
+        case TOKEN_EQUAL: return "EQUAL";
+        case TOKEN_AND: return "AND";
+        case TOKEN_OR: return "OR";
+        case TOKEN_NOT: return "NOT";
+        case TOKEN_AMPERSAND: return "AMPERSAND";
+        case TOKEN_PIPE: return "PIPE";
+        case TOKEN_LEFT_SHIFT: return "LEFT_SHIFT";
+        case TOKEN_RIGHT_SHIFT: return "RIGHT_SHIFT";
+        case TOKEN_INCREMENT: return "INCREMENT";
+        case TOKEN_DECREMENT: return "DECREMENT";
+        case TOKEN_PLUS_ASSIGN: return "PLUS_ASSIGN";
+        case TOKEN_MINUS_ASSIGN: return "MINUS_ASSIGN";
+        case TOKEN_MULTIPLY_ASSIGN: return "MULTIPLY_ASSIGN";
+        case TOKEN_DIVIDE_ASSIGN: return "DIVIDE_ASSIGN";
+        case TOKEN_MODULO_ASSIGN: return "MODULO_ASSIGN";
+        case TOKEN_ARROW: return "ARROW";
+        case TOKEN_CHAR: return "CHAR";
+        case TOKEN_STATIC: return "static";
+        case TOKEN_EXTERN: return "extern";
         case TOKEN_LESS_EQUAL: return "LESS_EQUAL";
         case TOKEN_GREATER_EQUAL: return "GREATER_EQUAL";
         case TOKEN_NOT_EQUAL: return "NOT_EQUAL";

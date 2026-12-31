@@ -10,7 +10,6 @@ int main() {
     if (result > 50) {
         return 1;
     } else {
-	    asm("mov $0x2000001, %rax");
         return 0;
     }
 }

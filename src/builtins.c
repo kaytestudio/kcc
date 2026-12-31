@@ -137,3 +137,8 @@ bool is_builtin_variadic(const char *name) {
     const BuiltinFunction *func = get_builtin_function(name);
     return func ? func->is_variadic : false;
 }
+
+int get_builtin_param_count(const char *name) {
+    const BuiltinFunction *func = get_builtin_function(name);
+    return func ? func->param_count : 0;
+}
