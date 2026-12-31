@@ -382,7 +382,7 @@ kcc/
 * ARM64 code is always shortened (values kept in registers, no needless instructions), but variables stay in memory. x86-64 code is not optimized (SH-2/SH-4 have dedicated optimizer passes).
 * Limited standard library support.
 * Preprocessor lacks complex macro handling.
-* Inline assembly not supported.
+* Inline assembly works on ARM64 and x86-64, but not every operand constraint is supported; the others are reported as errors.
 
 ---
 
