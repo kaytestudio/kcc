@@ -42,6 +42,9 @@ typedef struct {
     ASTNode *definition;    // the declaration that defines it, or NULL if another file does
     bool is_static, is_weak, is_used;
     int align;
+    const char *section;
+
+    const char *register_name;      // where asm wants it, for a local
 } Variable;
 
 /** The values a switch can jump to, collected while generating its body. */
@@ -80,11 +83,18 @@ typedef struct HostState {
     RecordType *types;          // made while generating, as for &array
     FILE *static_data;      // the static locals, written as they are declared
     int static_count;
+
+    // In a function that takes "..."
+    bool is_variadic;
+    int saved_registers;    // where its argument registers are kept
+    int named_registers;    // how many of them the named parameters use
+    int named_stack;        // bytes of named arguments on the caller's stack
 } HostState;
 
 static CType gen_expr(CodeGenerator *cg, ASTNode *node);
 static void gen_stmt(CodeGenerator *cg, ASTNode *node);
 static void gen_global(CodeGenerator *cg, ASTNode *node, Variable *var);
+static void emit_section(CodeGenerator *cg, ASTNode *node, const char *section, bool is_code);
 
 #define IS_ARM(cg) ((cg)->target.arch == KCC_ARCH_ARM64)
 #define IS_MACOS(cg) ((cg)->target.platform == KCC_PLATFORM_MACOS)
@@ -664,6 +674,7 @@ static CType field_type(RecordField *field) {
 }
 
 static CType gen_compound_literal(CodeGenerator *cg, ASTNode *node);
+static bool const_value(CodeGenerator *cg, bool char_unsigned, ASTNode *node, long *value, DataType *type);
 
 /** Puts the address of a global or a function into x0 / rax, wherever it is defined. */
 static void emit_address_of(CodeGenerator *cg, const char *name, bool is_here, bool is_weak) {
@@ -796,6 +807,8 @@ static CType gen_address(CodeGenerator *cg, ASTNode *node) {
 
         case AST_FUNCTION_CALL:
         case AST_ASSIGNMENT:
+        case AST_BINARY_OP:     // the comma operator
+        case AST_VA_ARG:
         case AST_TERNARY_OP: {
             // f().member: a struct's value is already an address
             CType type = gen_expr(cg, node);
@@ -1111,11 +1124,12 @@ typedef struct {
 
 /**
  * Places the arguments of a call. `named` of them are not part of "...", and
- * the first `used_regs` registers are taken. Returns the stack space needed.
+ * the first `*used_regs` registers are taken; this adds the ones the arguments
+ * use. Returns the stack space needed.
  */
 static int place_arguments(CodeGenerator *cg, ASTNode *node, CType *types, int count, int named,
-                           int used_regs, ArgPlace *places) {
-    int max_regs = IS_ARM(cg) ? 8 : 6, reg = used_regs, cursor = 0;
+                           int *used_regs, ArgPlace *places) {
+    int max_regs = IS_ARM(cg) ? 8 : 6, reg = *used_regs, cursor = 0;
     for (int i = 0; i < count; i++) {
         CType type = types[i];
         // Apple's arm64 ABI passes every variadic argument on the stack.
@@ -1146,23 +1160,273 @@ static int place_arguments(CodeGenerator *cg, ASTNode *node, CType *types, int c
             places[i].offset = stack_arg_offset(cg, type, i >= named, &cursor);
         }
     }
+    *used_regs = reg;
     return (cursor + 7) & ~7;
 }
 
-/** Reverses the bytes of a number: __builtin_bswap16, 32 and 64. */
-static CType gen_byte_swap(CodeGenerator *cg, ASTNode *node, int bits) {
-    CType type = make_type(bits == 16 ? TYPE_UNSIGNED_SHORT : bits == 32 ? TYPE_UNSIGNED_INT : TYPE_UNSIGNED_LONG, 0);
-    if (node->data.call_expr.argument_count != 1) {
-        fail(node, "'%s' takes 1 argument", node->data.call_expr.function_name);
+/** Leaves the address of a va_list's contents in x0 / rax. */
+static bool gen_va_list(CodeGenerator *cg, ASTNode *node, ASTNode *list) {
+    bool is_plain = IS_ARM(cg) && IS_MACOS(cg);
+    CType type;
+    if (IS_ARM(cg)) {
+        type = gen_address(cg, list);
+        if (!is_plain && is_pointer(type)) {        // a pointer to one works as well
+            emit_load(cg, type);
+            type.ptr--;
+        }
+    } else {
+        type = gen_value(cg, list);     // an array of one, so its address
+        if (is_pointer(type)) type.ptr--;
+    }
+    bool valid = is_plain ? type.base == TYPE_CHAR && type.ptr == 1 && !type.array :
+                 is_record(type) && type.record->field_count &&
+                 strcmp(type.record->fields[0].name ? type.record->fields[0].name : "",
+                        IS_ARM(cg) ? "__stack" : "gp_offset") == 0;
+    if (!valid) fail(node, "A va_list is needed here");
+    return valid;
+}
+
+/** va_start(list, last): points the list at the first argument after the named ones. */
+static void gen_va_start(CodeGenerator *cg, ASTNode *node, ASTNode *list) {
+    HostState *hs = cg->host;
+    if (!hs->is_variadic) {
+        fail(node, "va_start can only be used in a function that takes \"...\"");
+        return;
+    }
+    if (!gen_va_list(cg, node, list)) return;
+    int stack = 16 + hs->named_stack;       // above the saved frame pointer and return address
+    if (!IS_ARM(cg)) {
+        codegen_emit(cg, "    movl $%d, (%%rax)", hs->named_registers * 8);
+        codegen_emit(cg, "    movl $48, 4(%%rax)");
+        codegen_emit(cg, "    leaq %d(%%rbp), %%rcx", stack);
+        codegen_emit(cg, "    movq %%rcx, 8(%%rax)");
+        emit_local_address_in(cg, hs->saved_registers, 0, "%rcx");
+        codegen_emit(cg, "    movq %%rcx, 16(%%rax)");
+        return;
+    }
+    arm_load_const(cg, 9, stack);
+    codegen_emit(cg, "    add x9, x29, x9");
+    codegen_emit(cg, "    str x9, [x0]");
+    if (IS_MACOS(cg)) return;
+    emit_local_address_in(cg, hs->saved_registers, 9, "");
+    codegen_emit(cg, "    add x9, x9, #64");
+    codegen_emit(cg, "    str x9, [x0, #8]");       // the end of the integer registers
+    codegen_emit(cg, "    add x9, x9, #128");
+    codegen_emit(cg, "    str x9, [x0, #16]");      // the end of the vector registers
+    codegen_emit(cg, "    mov w9, #%d", -8 * (8 - hs->named_registers));
+    codegen_emit(cg, "    str w9, [x0, #24]");
+    codegen_emit(cg, "    mov w9, #%d", cg->target.platform == KCC_PLATFORM_NONE ? 0 : -128);
+    codegen_emit(cg, "    str w9, [x0, #28]");
+}
+
+static void gen_va_copy(CodeGenerator *cg, ASTNode *node, ASTNode *to, ASTNode *from) {
+    if (!gen_va_list(cg, node, to)) return;
+    push(cg);
+    if (!gen_va_list(cg, node, from)) return;
+    pop_second(cg);
+    int size = !IS_ARM(cg) ? 24 : IS_MACOS(cg) ? 8 : 32;
+    for (int at = 0; at < size; at += 8) {
+        codegen_emit(cg, IS_ARM(cg) ? "    ldr x9, [x0, #%d]" : "    movq %d(%%rax), %%rdx", at);
+        codegen_emit(cg, IS_ARM(cg) ? "    str x9, [x1, #%d]" : "    movq %%rdx, %d(%%rcx)", at);
+    }
+}
+
+/** va_arg(list, type): takes the next argument from the list. */
+static CType gen_va_arg(CodeGenerator *cg, ASTNode *node) {
+    CType type = node_type(node, node->data.cast_expr.target_type);
+    if (!is_supported(type) || is_void(type) || (is_record(type) && !type.record->complete) ||
+        type_align(type) > 8) {
+        fail(node, "va_arg does not support this type");
+        return make_type(TYPE_INT, 0);
+    }
+    if (!is_record(type) && scalar_size(type) < 4) {
+        fail(node, "An argument this small is passed as an int, so va_arg needs int here");
+        return make_type(TYPE_INT, 0);
+    }
+    if (!gen_va_list(cg, node, node->data.cast_expr.operand)) return type;
+
+    bool by_address = is_record(type) && IS_ARM(cg) && scalar_size(type) > 16;
+    bool on_stack = is_record(type) && !IS_ARM(cg) && is_returned_in_memory(cg, type);
+    int slot = by_address ? 8 : (scalar_size(type) + 7) & ~7;
+    int stack = new_label(cg), done = new_label(cg);
+    if (!IS_ARM(cg)) {
+        if (!on_stack) {
+            codegen_emit(cg, "    movl (%%rax), %%ecx");
+            codegen_emit(cg, "    cmpl $%d, %%ecx", 48 - slot);
+            codegen_emit(cg, "    ja %s%d", label_prefix(cg), stack);
+            codegen_emit(cg, "    addl $%d, (%%rax)", slot);
+            codegen_emit(cg, "    addq 16(%%rax), %%rcx");
+            emit_jump(cg, done);
+            emit_label(cg, stack);
+        }
+        codegen_emit(cg, "    movq 8(%%rax), %%rcx");
+        codegen_emit(cg, "    addq $%d, 8(%%rax)", slot);
+        emit_label(cg, done);
+        codegen_emit(cg, "    movq %%rcx, %%rax");
+    } else {
+        if (!IS_MACOS(cg)) {
+            // The offset is negative while there are registers left
+            codegen_emit(cg, "    ldrsw x9, [x0, #24]");
+            codegen_emit(cg, "    tbz x9, #63, %s%d", label_prefix(cg), stack);
+            codegen_emit(cg, "    add w10, w9, #%d", slot);
+            codegen_emit(cg, "    str w10, [x0, #24]");
+            codegen_emit(cg, "    cmp w10, #0");
+            codegen_emit(cg, "    b.gt %s%d", label_prefix(cg), stack);
+            codegen_emit(cg, "    ldr x10, [x0, #8]");
+            codegen_emit(cg, "    add x0, x10, x9");
+            emit_jump(cg, done);
+            emit_label(cg, stack);
+        }
+        codegen_emit(cg, "    ldr x9, [x0]");
+        arm_load_const(cg, 10, slot);
+        codegen_emit(cg, "    add x10, x9, x10");
+        codegen_emit(cg, "    str x10, [x0]");
+        codegen_emit(cg, "    mov x0, x9");
+        emit_label(cg, done);
+        if (by_address) codegen_emit(cg, "    ldr x0, [x0]");
+    }
+    if (!is_record(type)) emit_load(cg, type);
+    return type;
+}
+
+/** The atomic operations on a number or pointer. They are all made as strict as possible. */
+static CType gen_atomic(CodeGenerator *cg, ASTNode *node, const char *operation) {
+    const CType fallback = make_type(TYPE_INT, 0);
+    ASTNode **args = node->data.call_expr.arguments;
+    bool loads = strcmp(operation, "load_n") == 0, stores = strcmp(operation, "store_n") == 0;
+    bool adds = strcmp(operation, "fetch_add") == 0, subtracts = strcmp(operation, "fetch_sub") == 0;
+    const char *name = node->data.call_expr.function_name;
+    int count = loads ? 2 : 3;
+    long order;
+    DataType order_type;
+    if (node->data.call_expr.argument_count != count) {
+        fail(node, "'%s' takes %d arguments", name, count);
+        return fallback;
+    }
+    if (!const_value(cg, codegen_char_is_unsigned(cg->target), args[count - 1], &order, &order_type)) {
+        fail(node, "The last argument of '%s' must be a constant", name);
+    }
+
+    CType type = gen_value(cg, args[0]);
+    if (!is_pointer(type)) {
+        fail(node, "'%s' needs a pointer", name);
+        return fallback;
+    }
+    type = pointed_type(type);
+    if (is_record(type) || is_function(type) || type.array || is_void(type) || !is_supported(type) ||
+        type.unaligned || (is_pointer(type) && (adds || subtracts))) {
+        fail(node, "'%s' does not support this type", name);
+        return fallback;
+    }
+    int size = scalar_size(type);
+    const char *suffix = size == 1 ? "b" : size == 2 ? "h" : "", *w = size == 8 ? "x" : "w";
+    const char *x86 = size == 1 ? "b %al" : size == 2 ? "w %ax" : size == 4 ? "l %eax" : "q %rax";
+    if (loads) {
+        if (IS_ARM(cg)) {
+            codegen_emit(cg, "    ldar%s %s0, [x0]", suffix, w);
+            emit_narrow(cg, type);
+        } else {
+            emit_load(cg, type);
+        }
         return type;
     }
-    ASTNode *value = node->data.call_expr.arguments[0];
-    check_assignable(node, type, gen_value(cg, value), value);
+
+    push(cg);
+    check_assignable(node, type, gen_value(cg, args[1]), args[1]);
     emit_narrow(cg, type);
-    if (bits == 16) EMIT(cg, "rev16 w0, w0", "rolw $8, %ax");
-    else if (bits == 32) EMIT(cg, "rev w0, w0", "bswapl %eax");
-    else EMIT(cg, "rev x0, x0", "bswapq %rax");
+    pop_second(cg);
+    if (!IS_ARM(cg)) {
+        if (subtracts) codegen_emit(cg, "    negq %%rax");
+        codegen_emit(cg, "    %s%s, (%%rcx)", adds || subtracts ? "lock xadd" : "xchg", x86);
+    } else if (stores) {
+        codegen_emit(cg, "    stlr%s %s0, [x1]", suffix, w);
+    } else {
+        int again = new_label(cg);
+        emit_label(cg, again);
+        codegen_emit(cg, "    ldaxr%s %s9, [x1]", suffix, w);
+        if (adds || subtracts) codegen_emit(cg, "    %s x10, x9, x0", adds ? "add" : "sub");
+        else codegen_emit(cg, "    mov x10, x0");
+        codegen_emit(cg, "    stlxr%s w11, %s10, [x1]", suffix, w);
+        codegen_emit(cg, "    cbnz w11, %s%d", label_prefix(cg), again);
+        codegen_emit(cg, "    mov x0, x9");
+    }
+    if (stores) return make_type(TYPE_VOID, 0);
+    emit_narrow(cg, type);
     return type;
+}
+
+/**
+ * Generates a call to something that is part of the compiler. Returns false if
+ * the name is not one of those.
+ */
+static bool gen_builtin(CodeGenerator *cg, ASTNode *node, CType *result) {
+    const char *name = node->data.call_expr.function_name;
+    int count = node->data.call_expr.argument_count;
+    ASTNode **args = node->data.call_expr.arguments;
+    *result = make_type(TYPE_VOID, 0);
+
+    // System headers are skipped, so <stdarg.h>'s names have to work by themselves
+    const char *list = strncmp(name, "__builtin_va_", 13) == 0 ? name + 10 : name;
+    int lists = strcmp(list, "va_start") == 0 || strcmp(list, "va_copy") == 0 ? 2 : strcmp(list, "va_end") == 0 ? 1 : 0;
+    if (lists) {
+        if (count != lists) fail(node, "'%s' takes %d argument%s", name, lists, lists == 1 ? "" : "s");
+        else if (strcmp(list, "va_start") == 0) gen_va_start(cg, node, args[0]);
+        else if (strcmp(list, "va_copy") == 0) gen_va_copy(cg, node, args[0], args[1]);
+        else gen_va_list(cg, node, args[0]);
+        return true;
+    }
+    if (strcmp(name, "__sync_synchronize") == 0) {
+        EMIT(cg, "dmb ish", "mfence");
+        return true;
+    }
+    static const char *atomics[] = {"load_n", "store_n", "exchange_n", "fetch_add", "fetch_sub"};
+    for (int i = 0; i < 5; i++) {
+        if (strncmp(name, "__atomic_", 9) == 0 && strcmp(name + 9, atomics[i]) == 0) {
+            *result = gen_atomic(cg, node, name + 9);
+            return true;
+        }
+    }
+
+    static const struct { const char *name; DataType type; } counts[] = {
+        {"__builtin_bswap16", TYPE_UNSIGNED_SHORT}, {"__builtin_bswap32", TYPE_UNSIGNED_INT},
+        {"__builtin_bswap64", TYPE_UNSIGNED_LONG},
+        {"__builtin_ctz", TYPE_UNSIGNED_INT}, {"__builtin_ctzl", TYPE_UNSIGNED_LONG},
+        {"__builtin_ctzll", TYPE_UNSIGNED_LONG},
+        {"__builtin_clz", TYPE_UNSIGNED_INT}, {"__builtin_clzl", TYPE_UNSIGNED_LONG},
+        {"__builtin_clzll", TYPE_UNSIGNED_LONG},
+    };
+    for (int i = 0; i < 9; i++) {
+        if (strcmp(name, counts[i].name) != 0) continue;
+        CType type = make_type(counts[i].type, 0);
+        *result = i < 3 ? type : make_type(TYPE_INT, 0);
+        if (count != 1) {
+            fail(node, "'%s' takes 1 argument", name);
+            return true;
+        }
+        check_assignable(node, type, gen_value(cg, args[0]), args[0]);
+        emit_narrow(cg, type);
+        bool wide = scalar_size(type) == 8;
+        if (i == 0) EMIT(cg, "rev16 w0, w0", "rolw $8, %ax");
+        else if (i == 2) EMIT(cg, "rev x0, x0", "bswapq %rax");
+        else if (i < 3) EMIT(cg, "rev w0, w0", "bswapl %eax");
+        else if (IS_ARM(cg)) {
+            if (i < 6) codegen_emit(cg, wide ? "    rbit x0, x0" : "    rbit w0, w0");
+            codegen_emit(cg, wide ? "    clz x0, x0" : "    clz w0, w0");
+        } else {
+            codegen_emit(cg, i < 6 ? "    bsfq %%rax, %%rax" : "    bsrq %%rax, %%rax");
+            if (i >= 6) codegen_emit(cg, "    xorl $%d, %%eax", wide ? 63 : 31);
+        }
+        return true;
+    }
+
+    // No library has the others
+    if (strncmp(name, "__builtin_", 10) == 0 || strncmp(name, "__atomic_", 9) == 0 ||
+        strncmp(name, "__sync_", 7) == 0) {
+        fail(node, "'%s' is not supported", name);
+        *result = make_type(TYPE_INT, 0);
+        return true;
+    }
+    return false;
 }
 
 static CType gen_call(CodeGenerator *cg, ASTNode *node) {
@@ -1203,19 +1467,8 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
         push(cg);
     }
     ASTNode *func = callee ? NULL : find_function(hs, name);
-    if (!func && !callee) {
-        int bits;
-        char rest;
-        if (sscanf(name, "__builtin_bswap%d%c", &bits, &rest) == 1 && (bits == 16 || bits == 32 || bits == 64)) {
-            return gen_byte_swap(cg, node, bits);
-        }
-        // These are part of a compiler, so no library has them
-        if (strncmp(name, "__builtin_", 10) == 0 || strncmp(name, "__atomic_", 9) == 0 ||
-            strncmp(name, "__sync_", 7) == 0) {
-            fail(node, "'%s' is not supported", name);
-            return result;
-        }
-    }
+    if (!func && !callee && gen_builtin(cg, node, &result)) return result;
+    result = make_type(TYPE_INT, 0);
     if (func) {
         func->is_used = true;
         signature = func->signature;
@@ -1284,7 +1537,8 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
 
     ArgPlace places[MAX_CALL_ARGS];
     int copies[MAX_CALL_ARGS];
-    int area = place_arguments(cg, node, types, count, named, in_memory && !IS_ARM(cg), places);
+    int used = in_memory && !IS_ARM(cg);
+    int area = place_arguments(cg, node, types, count, named, &used, places);
     // Structs passed in registers or by address are first copied above the arguments.
     for (int i = 0; i < count; i++) {
         copies[i] = places[i].offset;
@@ -1874,6 +2128,9 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
         case AST_FUNCTION_CALL:
             return gen_call(cg, node);
 
+        case AST_VA_ARG:
+            return gen_va_arg(cg, node);
+
         case AST_UNARY_OP: {
             CType type = gen_value(cg, node->data.unary_expr.operand);
             TokenType op = node->data.unary_expr.operator;
@@ -1903,6 +2160,10 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
         case AST_BINARY_OP: {
             TokenType op = node->data.binary_expr.operator;
             if (op == TOKEN_AND || op == TOKEN_OR) return gen_logical(cg, node);
+            if (op == TOKEN_COMMA) {
+                gen_expr(cg, node->data.binary_expr.left);
+                return gen_expr(cg, node->data.binary_expr.right);
+            }
             CType left = gen_value(cg, node->data.binary_expr.left);
             push(cg);
             CType right = gen_value(cg, node->data.binary_expr.right);
@@ -2012,6 +2273,7 @@ static void gen_static_local(CodeGenerator *cg, ASTNode *node, CType type) {
     var->type = type;
     var->is_static = true;
     var->align = node->align;
+    var->section = node->section;
     var->definition = node;
 
     hs->locals = grow(hs->locals, hs->local_count, &hs->local_cap, sizeof(Variable));
@@ -2044,7 +2306,10 @@ static void gen_local(CodeGenerator *cg, ASTNode *node) {
         gen_static_local(cg, node, type);
         return;
     }
-    int offset = add_local(cg, node->data.var_decl.name, type, node->align)->offset;
+    Variable *var = add_local(cg, node->data.var_decl.name, type, node->align);
+    var->register_name = node->register_name;
+    if (node->section) fail(node, "A section is only possible for a global or static variable");
+    int offset = var->offset;
     if (!init) return;
 
     if (init->type == AST_ARRAY_LITERAL && !type.array && !is_record(type)) {
@@ -2261,6 +2526,7 @@ static void declare_global(CodeGenerator *cg, ASTNode *node) {
     if (defines && (has_value || !var->definition)) var->definition = node;
     if (node->align > var->align) var->align = node->align;
     var->is_weak |= node->is_weak;
+    if (node->section) var->section = node->section;
 }
 
 /** Returns the struct at the address in x0 / rax. */
@@ -2288,6 +2554,351 @@ static void gen_return_record(CodeGenerator *cg, bool unaligned) {
         codegen_emit(cg, "    movq 8(%%rax), %%rdx");
         codegen_emit(cg, "    movq (%%rax), %%rax");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Inline assembly with operands
+// ---------------------------------------------------------------------------
+
+#define MAX_ASM_OPERANDS 30
+
+/** One operand and where it is kept while the assembly runs. */
+typedef struct {
+    CType type;
+    enum { ASM_REGISTER, ASM_MEMORY, ASM_CONSTANT } kind;
+    bool is_output, reads;      // "+" does both
+    int reg;                    // -1 until one is chosen; for ASM_MEMORY it holds the address
+    int same_as;                // the output that a digit names, or -1
+    long constant;
+    int address, value;         // which temporaries hold them
+} AsmPlace;
+
+static const char *x86_register_names[16][4] = {
+    {"al", "ax", "eax", "rax"}, {"cl", "cx", "ecx", "rcx"}, {"dl", "dx", "edx", "rdx"}, {"bl", "bx", "ebx", "rbx"},
+    {"spl", "sp", "esp", "rsp"}, {"bpl", "bp", "ebp", "rbp"}, {"sil", "si", "esi", "rsi"}, {"dil", "di", "edi", "rdi"},
+    {"r8b", "r8w", "r8d", "r8"}, {"r9b", "r9w", "r9d", "r9"}, {"r10b", "r10w", "r10d", "r10"},
+    {"r11b", "r11w", "r11d", "r11"}, {"r12b", "r12w", "r12d", "r12"}, {"r13b", "r13w", "r13d", "r13"},
+    {"r14b", "r14w", "r14d", "r14"}, {"r15b", "r15w", "r15d", "r15"},
+};
+
+/** The number of an integer register, or -1. */
+static int find_register(CodeGenerator *cg, const char *name) {
+    if (*name == '%') name++;
+    if (IS_ARM(cg)) {
+        int number;
+        char kind, rest;
+        if (strcmp(name, "sp") == 0) return 31;
+        if (strcmp(name, "fp") == 0) return 29;
+        if (strcmp(name, "lr") == 0) return 30;
+        if (sscanf(name, "%c%d%c", &kind, &number, &rest) == 2 && (kind == 'x' || kind == 'w') &&
+            number >= 0 && number <= 30) return number;
+        return -1;
+    }
+    for (int i = 0; i < 16; i++) {
+        for (int size = 0; size < 4; size++) {
+            if (strcmp(name, x86_register_names[i][size]) == 0) return i;
+        }
+    }
+    return -1;
+}
+
+/** Registers that a function has to leave as it found them. */
+static bool is_preserved(CodeGenerator *cg, int reg) {
+    return IS_ARM(cg) ? reg >= 19 && reg <= 28 : reg == 3 || reg >= 12;
+}
+
+/** Registers that kcc's own code depends on. */
+static bool is_reserved(CodeGenerator *cg, int reg) {
+    return IS_ARM(cg) ? reg == 29 || reg == 31 : reg == 4 || reg == 5;
+}
+
+/** Marks a changed register. Returns false for one that can't be. */
+static bool add_clobber(CodeGenerator *cg, const char *name, uint32_t *changed) {
+    static const char *others[] = {"memory", "cc", "flags", "fpsr", "dirflag", "nzcv", NULL};
+    for (int i = 0; others[i]; i++) {
+        if (strcmp(name, others[i]) == 0) return true;
+    }
+    int reg = find_register(cg, name), number;
+    if (reg >= 0) {
+        *changed |= 1u << reg;
+        return !is_reserved(cg, reg);
+    }
+    // kcc keeps nothing in the vector registers, but some belong to the caller
+    char rest;
+    if (!IS_ARM(cg)) return sscanf(name + (*name == '%'), "xmm%d%c", &number, &rest) == 1 && number >= 0 && number < 16;
+    return strchr("vqdsz", *name) && sscanf(name + 1, "%d%c", &number, &rest) == 1 && number >= 0 && number < 32 &&
+           (number < 8 || number > 15);
+}
+
+/** Works out from its constraint what an operand can be. */
+static bool read_constraint(CodeGenerator *cg, ASTNode *node, AsmOperand *operand, AsmPlace *place, int outputs) {
+    const char *at = operand->constraint;
+    bool any = false, memory = false, constant = false;
+    place->reg = place->same_as = -1;
+    if (place->is_output) {
+        if (*at != '=' && *at != '+') return false;
+        place->reads = *at++ == '+';
+    }
+    for (; *at; at++) {
+        static const struct { char letter; int reg; } letters[] = {{'a', 0}, {'c', 1}, {'d', 2}, {'b', 3}, {'S', 6}, {'D', 7}};
+        int fixed = -1;
+        for (int i = 0; i < 6 && !IS_ARM(cg); i++) {
+            if (letters[i].letter == *at) fixed = letters[i].reg;
+        }
+        if (*at == '&' || *at == '%') continue;     // operands never share a register here
+        if (isdigit((unsigned char)*at)) {
+            if (place->is_output || place->same_as >= 0 || *at - '0' >= outputs) return false;
+            place->same_as = *at - '0';
+        } else if (fixed >= 0) {
+            if (place->reg >= 0) return false;
+            place->reg = fixed;
+        } else if (*at == 'r' || *at == 'g' || (*at == 'q' && !IS_ARM(cg))) {
+            any = true;
+        } else if (*at == 'm' || *at == 'o' || (*at == 'Q' && IS_ARM(cg))) {
+            memory = true;
+        } else if (!place->is_output && (strchr("inZ", *at) || (*at >= 'I' && *at <= 'O') || (*at == 'e' && !IS_ARM(cg)))) {
+            constant = true;
+        } else {
+            return false;
+        }
+    }
+    DataType type;
+    bool known = constant && const_value(cg, codegen_char_is_unsigned(cg->target), operand->value,
+                                         &place->constant, &type);
+    // These letters all allow 0 to 31; anything else can go in the register
+    bool fits = known && (strpbrk(operand->constraint, "in") ||
+                          (strpbrk(operand->constraint, IS_ARM(cg) ? "I" : "IJKNe") &&
+                           place->constant >= 0 && place->constant < 32));
+    if (place->same_as >= 0 || place->reg >= 0 || (any && !fits)) {
+        place->kind = ASM_REGISTER;
+    } else if (constant) {
+        place->kind = ASM_CONSTANT;
+        if (!known) {
+            fail(node, "This asm operand must be a constant that kcc can evaluate");
+        }
+    } else if (memory) {
+        place->kind = ASM_MEMORY;
+    } else {
+        return false;
+    }
+
+    // register long x asm("x0") has to be in that register
+    if (place->kind == ASM_REGISTER && operand->value && operand->value->type == AST_IDENTIFIER) {
+        HostState *hs = cg->host;
+        Variable *var = find_variable(hs->locals, hs->local_count, operand->value->data.identifier.name);
+        if (var && var->register_name) {
+            int reg = find_register(cg, var->register_name);
+            if (reg < 0 || is_reserved(cg, reg) || (place->reg >= 0 && place->reg != reg)) {
+                fail(node, "'%s' cannot be in register '%s' here", var->name, var->register_name);
+                reg = 0;
+            }
+            place->reg = reg;
+        }
+    }
+    return true;
+}
+
+/** Writes an operand the way the assembler wants it. */
+static bool print_operand(CodeGenerator *cg, FILE *out, AsmPlace *place, char modifier) {
+    if (place->kind == ASM_CONSTANT) {
+        if (modifier && modifier != 'c' && (modifier != 'P' || IS_ARM(cg))) return false;
+        fprintf(out, "%s%ld", modifier ? "" : IS_ARM(cg) ? "#" : "$", place->constant);
+        return true;
+    }
+    if (place->kind == ASM_MEMORY) {
+        if (modifier && (IS_ARM(cg) || !strchr("bwkq", modifier))) return false;
+        if (IS_ARM(cg)) fprintf(out, "[x%d]", place->reg);
+        else fprintf(out, "(%%%s)", x86_register_names[place->reg][3]);
+        return true;
+    }
+    if (IS_ARM(cg)) {
+        if (modifier && modifier != 'w' && modifier != 'x') return false;
+        fprintf(out, "%c%d", modifier ? modifier : 'x', place->reg);
+        return true;
+    }
+    int size = scalar_size(place->type);
+    const char *sizes = "bwkq", *found = modifier ? strchr(sizes, modifier) : NULL;
+    if (modifier && !found) return false;
+    fprintf(out, "%%%s", x86_register_names[place->reg][found ? found - sizes : size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3]);
+    return true;
+}
+
+/** Fills the operands into the assembly. */
+static char *fill_asm(CodeGenerator *cg, ASTNode *node, AsmPlace *places) {
+    int count = node->data.asm_stmt.operand_count;
+    char *code = strdup(node->data.asm_stmt.code), *text = NULL;
+    size_t length = 0;
+    FILE *out = open_memstream(&text, &length);
+    if (!code || !out) error_fatal("Out of memory in code generator");
+    codegen_decode_string(node->data.asm_stmt.code, code);
+    for (const char *at = code; *at; at++) {
+        if (!IS_ARM(cg) && strchr("{|}", *at)) {
+            fail(node, "Choosing between dialects with '{' in asm is not supported");
+            break;
+        }
+        if (*at != '%') {
+            fputc(*at, out);
+            continue;
+        }
+        at++;
+        if (*at == '%') {
+            fputc('%', out);
+            continue;
+        }
+        const char *start = at;
+        char modifier = isalpha((unsigned char)*at) ? *at++ : 0;
+        int index = -1;
+        if (isdigit((unsigned char)*at)) {
+            char *end;
+            long number = strtol(at, &end, 10);
+            if (number < count) index = (int)number;
+            at = end - 1;
+        } else if (*at == '[') {
+            size_t name = strcspn(at + 1, "]");
+            for (int i = 0; i < count; i++) {
+                const char *other = node->data.asm_stmt.operands[i].name;
+                if (other && strlen(other) == name && strncmp(other, at + 1, name) == 0) index = i;
+            }
+            at += name;
+            if (*at) at++;
+        }
+        if (index < 0 || !print_operand(cg, out, &places[index], modifier)) {
+            fail(node, "'%%%.12s' in asm is not supported or names no operand", start);
+            break;
+        }
+    }
+    fclose(out);
+    free(code);
+    return text;
+}
+
+static void gen_asm(CodeGenerator *cg, ASTNode *node) {
+    int count = node->data.asm_stmt.operand_count, outputs = node->data.asm_stmt.output_count;
+    AsmOperand *operands = node->data.asm_stmt.operands;
+    AsmPlace places[MAX_ASM_OPERANDS] = {0};
+    uint32_t changed = 0, reads = 0, writes = 0;
+    if (count > MAX_ASM_OPERANDS) {
+        fail(node, "Too many operands in asm");
+        return;
+    }
+    for (int i = 0; i < node->data.asm_stmt.clobber_count; i++) {
+        if (!add_clobber(cg, node->data.asm_stmt.clobbers[i], &changed)) {
+            fail(node, "asm that changes '%s' is not supported", node->data.asm_stmt.clobbers[i]);
+        }
+    }
+
+    // Registers that were asked for by name come first
+    for (int i = 0; i < count; i++) {
+        AsmPlace *place = &places[i];
+        place->is_output = i < outputs;
+        if (!operands[i].value) return;     // already reported
+        if (!read_constraint(cg, node, &operands[i], place, outputs)) {
+            fail(node, "The asm constraint \"%s\" is not supported here", operands[i].constraint);
+            return;
+        }
+        if (place->kind != ASM_REGISTER || place->reg < 0) continue;
+        uint32_t bit = 1u << place->reg;
+        if ((changed & bit) || (place->is_output && (writes & bit)) ||
+            ((!place->is_output || place->reads) && (reads & bit))) {
+            fail(node, "Two parts of this asm need the same register");
+            return;
+        }
+        if (place->is_output) writes |= bit;
+        if (!place->is_output || place->reads) reads |= bit;
+    }
+    static const int arm_order[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, -1};
+    static const int x86_order[] = {0, 1, 2, 6, 7, 8, 9, 10, 11, 3, 12, 13, 14, 15, -1};
+    const int *next = IS_ARM(cg) ? arm_order : x86_order;
+    uint32_t taken = changed | reads | writes;
+    for (int i = 0; i < count; i++) {
+        AsmPlace *place = &places[i];
+        if (place->kind == ASM_CONSTANT || place->reg >= 0) continue;
+        if (place->same_as >= 0) {
+            AsmPlace *output = &places[place->same_as];
+            if (output->kind != ASM_REGISTER || output->reads || (reads & (1u << output->reg))) {
+                fail(node, "This asm operand cannot share a register with output %d", place->same_as);
+                return;
+            }
+            place->reg = output->reg;
+            reads |= 1u << place->reg;
+            continue;
+        }
+        while (*next >= 0 && (taken & (1u << *next))) next++;
+        if (*next < 0) {
+            fail(node, "This asm needs more registers than there are");
+            return;
+        }
+        place->reg = *next;
+        taken |= 1u << place->reg;
+    }
+
+    // Work out every operand before any register gets its value
+    int temporaries = 0;
+    for (int i = 0; i < count; i++) {
+        AsmPlace *place = &places[i];
+        ASTNode *value = operands[i].value;
+        if (place->kind == ASM_CONSTANT) continue;
+        if (!place->is_output && place->kind == ASM_REGISTER) {
+            place->type = gen_value(cg, value);
+            push(cg);
+            place->value = temporaries++;
+            continue;
+        }
+        place->type = gen_address(cg, value);
+        push(cg);
+        place->address = temporaries++;
+        if (place->kind == ASM_MEMORY) continue;
+        if (place->type.array || is_record(place->type) || is_function(place->type) || !is_supported(place->type)) {
+            fail(node, "An asm operand in a register must be a number or a pointer");
+            place->type = make_type(TYPE_INT, 0);
+        }
+        if (place->reads) emit_load(cg, place->type);
+        push(cg);
+        place->value = temporaries++;
+    }
+#define TEMP_OFFSET(i) (16 * (temporaries - 1 - (i)))
+    int saved[32] = {0};
+    for (int reg = 0; reg < 32; reg++) {
+        if (!(taken & (1u << reg)) || !is_preserved(cg, reg)) continue;
+        saved[reg] = add_local(cg, "", make_type(TYPE_LONG, 0), 8)->offset;
+        emit_local_address_in(cg, saved[reg], 9, "%rax");
+        if (IS_ARM(cg)) codegen_emit(cg, "    str x%d, [x9]", reg);
+        else codegen_emit(cg, "    movq %%%s, (%%rax)", x86_register_names[reg][3]);
+    }
+    for (int i = 0; i < count; i++) {
+        AsmPlace *place = &places[i];
+        bool loads = place->kind == ASM_MEMORY || (place->kind == ASM_REGISTER && (!place->is_output || place->reads));
+        if (!loads) continue;
+        int offset = TEMP_OFFSET(place->kind == ASM_MEMORY ? place->address : place->value);
+        if (IS_ARM(cg)) codegen_emit(cg, "    ldr x%d, [sp, #%d]", place->reg, offset);
+        else codegen_emit(cg, "    movq %d(%%rsp), %%%s", offset, x86_register_names[place->reg][3]);
+    }
+
+    char *text = fill_asm(cg, node, places);
+    if (*text) codegen_emit(cg, "    %s", text);
+    free(text);
+
+    for (int i = 0; i < outputs; i++) {
+        if (places[i].kind != ASM_REGISTER) continue;
+        int offset = TEMP_OFFSET(places[i].value);
+        if (IS_ARM(cg)) codegen_emit(cg, "    str x%d, [sp, #%d]", places[i].reg, offset);
+        else codegen_emit(cg, "    movq %%%s, %d(%%rsp)", x86_register_names[places[i].reg][3], offset);
+    }
+    for (int reg = 0; reg < 32; reg++) {
+        if (!saved[reg]) continue;
+        emit_local_address_in(cg, saved[reg], 9, "%rax");
+        if (IS_ARM(cg)) codegen_emit(cg, "    ldr x%d, [x9]", reg);
+        else codegen_emit(cg, "    movq (%%rax), %%%s", x86_register_names[reg][3]);
+    }
+    for (int i = 0; i < outputs; i++) {
+        if (places[i].kind != ASM_REGISTER) continue;
+        int value = TEMP_OFFSET(places[i].value), address = TEMP_OFFSET(places[i].address);
+        codegen_emit(cg, IS_ARM(cg) ? "    ldr x0, [sp, #%d]" : "    movq %d(%%rsp), %%rax", value);
+        codegen_emit(cg, IS_ARM(cg) ? "    ldr x1, [sp, #%d]" : "    movq %d(%%rsp), %%rcx", address);
+        emit_store(cg, places[i].type);
+    }
+#undef TEMP_OFFSET
+    emit_reserve_stack(cg, -16 * temporaries);
 }
 
 static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
@@ -2411,8 +3022,8 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
             int locals = hs->local_count, stack = hs->stack_size, scope = cg->scope_start;
             ASTNode *init = node->data.for_stmt.init;
             cg->scope_start = locals;
-            if (init && init->type == AST_VAR_DECL) gen_local(cg, init);
-            else if (init) gen_expr(cg, init);
+            for (; init && init->type == AST_VAR_DECL; init = init->next_declared) gen_local(cg, init);
+            if (init && init->type != AST_STRUCT) gen_expr(cg, init);
             emit_label(cg, start);
             if (node->data.for_stmt.condition) {
                 gen_value(cg, node->data.for_stmt.condition);
@@ -2445,6 +3056,10 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
         }
 
         case AST_ASM_STATEMENT: {
+            if (node->data.asm_stmt.has_operands) {
+                gen_asm(cg, node);
+                break;
+            }
             char *code = strdup(node->data.asm_stmt.code);
             if (!code) error_fatal("Out of memory in code generator");
             codegen_decode_string(node->data.asm_stmt.code, code);
@@ -2460,6 +3075,35 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
     }
 }
 
+/** Keeps the argument registers in memory for va_arg, as each platform lays them out. */
+static void save_argument_registers(CodeGenerator *cg) {
+    HostState *hs = cg->host;
+    if (IS_ARM(cg) && IS_MACOS(cg)) return;     // they are all on the stack there
+    // First the integer registers, then the 16-byte vector ones. kcc never reads
+    // those, but it can hand the list on to vprintf. Code without an operating
+    // system may not be allowed to touch them.
+    bool vectors = cg->target.platform != KCC_PLATFORM_NONE;
+    int registers = IS_ARM(cg) ? 8 : 6;
+    CType area = {TYPE_LONG, 0, registers + 16, NULL, false};
+    hs->saved_registers = add_local(cg, "", area, 16)->offset;
+    if (IS_ARM(cg)) {
+        emit_local_address_in(cg, hs->saved_registers, 9, "");
+        for (int i = 0; i < 8; i += 2) codegen_emit(cg, "    stp x%d, x%d, [x9, #%d]", i, i + 1, i * 8);
+        for (int i = 0; vectors && i < 8; i += 2) {
+            codegen_emit(cg, "    stp q%d, q%d, [x9, #%d]", i, i + 1, 64 + i * 16);
+        }
+        return;
+    }
+    static const char *names[] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
+    for (int i = 0; i < 6; i++) codegen_emit(cg, "    movq %s, -%d(%%rbp)", names[i], hs->saved_registers - i * 8);
+    if (!vectors) return;
+    int none = new_label(cg);       // al says whether the caller used any
+    codegen_emit(cg, "    testb %%al, %%al");
+    codegen_emit(cg, "    je %s%d", label_prefix(cg), none);
+    for (int i = 0; i < 8; i++) codegen_emit(cg, "    movaps %%xmm%d, -%d(%%rbp)", i, hs->saved_registers - 48 - i * 16);
+    emit_label(cg, none);
+}
+
 static void gen_function(CodeGenerator *cg, ASTNode *node) {
     static const char *x86_regs[] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
     HostState *hs = cg->host;
@@ -2470,10 +3114,6 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
     if (!is_supported(hs->return_type) ||
         (is_record(hs->return_type) && !hs->return_type.record->complete)) {
         fail(node, "The return type of '%s' is not supported", name);
-        return;
-    }
-    if (node->is_variadic) {
-        fail(node, "Defining a variadic function ('%s') is not supported", name);
         return;
     }
     if (params > MAX_CALL_ARGS) {
@@ -2499,15 +3139,14 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
     for (int i = 0; i < params; i++) {
         ASTNode *param = node->data.function_decl.parameters[i];
         types[i] = param_type(param);
-        if (!param->data.parameter.name) {
-            fail(node, "Parameter %d of '%s' has no name", i + 1, name);
-        } else if (!is_supported(types[i]) || is_void(types[i]) ||
+        const char *param_name = param->data.parameter.name ? param->data.parameter.name : "";
+        if (!is_supported(types[i]) || is_void(types[i]) ||
                    (is_record(types[i]) && !types[i].record->complete)) {
-            fail(node, "The type of parameter '%s' is not supported", param->data.parameter.name);
+            fail(node, "The type of parameter '%s' is not supported", param_name);
         } else {
             for (int j = 0; j < i; j++) {
                 const char *other = node->data.function_decl.parameters[j]->data.parameter.name;
-                if (other && strcmp(other, param->data.parameter.name) == 0) {
+                if (other && strcmp(other, param_name) == 0) {
                     fail(node, "Parameter '%s' is declared twice", other);
                 }
             }
@@ -2518,6 +3157,8 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
 
     const CType address = make_type(TYPE_VOID, 1);
     bool in_memory = is_returned_in_memory(cg, hs->return_type);
+    hs->is_variadic = node->is_variadic;
+    if (hs->is_variadic) save_argument_registers(cg);
     if (in_memory) {
         hs->return_slot = add_local(cg, "", address, 8)->offset;
         emit_local_address_in(cg, hs->return_slot, 9, "%rax");
@@ -2525,7 +3166,8 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
     }
     ArgPlace places[MAX_CALL_ARGS];
     int offsets[MAX_CALL_ARGS], slots[MAX_CALL_ARGS];
-    place_arguments(cg, node, types, params, params, in_memory && !IS_ARM(cg), places);
+    hs->named_registers = in_memory && !IS_ARM(cg);
+    hs->named_stack = place_arguments(cg, node, types, params, params, &hs->named_registers, places);
 
     // First save every register, as copying a struct needs some of them.
     for (int i = 0; i < params; i++) {
@@ -2588,8 +3230,14 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
     fclose(cg->output_file);
     cg->output_file = output;
 
+    const char *section = NULL;
+    for (int i = 0; i < hs->function_count; i++) {
+        ASTNode *other = hs->functions[i];
+        if (other->section && strcmp(other->data.function_decl.name, name) == 0) section = other->section;
+    }
     int frame = (hs->max_stack_size + 15) & ~15;
     codegen_emit(cg, "");
+    if (section) emit_section(cg, node, section, true);
     if (!node->is_static && (IS_MACOS(cg) || !node->is_weak)) codegen_emit(cg, ".globl %s%s", sym_prefix(cg), name);
     if (node->is_weak) codegen_emit(cg, "%s %s%s", IS_MACOS(cg) ? ".weak_definition" : ".weak", sym_prefix(cg), name);
     codegen_emit(cg, ".p2align %d", IS_ARM(cg) ? 2 : 4);
@@ -2623,6 +3271,7 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
         codegen_emit(cg, "    popq %%rbp");
         codegen_emit(cg, "    retq");
     }
+    if (section) codegen_emit(cg, ".text");
 }
 
 // ---------------------------------------------------------------------------
@@ -2735,16 +3384,38 @@ static void emit_global_value(CodeGenerator *cg, ASTNode *node, CType type, ASTN
     }
 }
 
+/** Switches to the section that an attribute names. */
+static void emit_section(CodeGenerator *cg, ASTNode *node, const char *section, bool is_code) {
+    bool valid = *section != '\0';
+    for (const char *c = section; *c; c++) {
+        if (!isalnum((unsigned char)*c) && !strchr("._$-,", *c)) valid = false;
+    }
+    // On macOS it is "segment,section"; elsewhere there is only a name
+    if (!valid || !strchr(section, ',') != !IS_MACOS(cg)) {
+        fail(node, "'%s' is not a section name for this target", section);
+        return;
+    }
+    if (IS_MACOS(cg)) {
+        codegen_emit(cg, ".section %s%s", section, is_code ? ",regular,pure_instructions" : "");
+        return;
+    }
+    bool is_text = is_code || strncmp(section, ".text", 5) == 0;
+    codegen_emit(cg, ".section %s,\"%s\",%%%s", section,
+                 is_text ? "ax" : strncmp(section, ".rodata", 7) == 0 ? "a" : "aw",
+                 strncmp(section, ".bss", 4) == 0 ? "nobits" : "progbits");
+}
+
 static void gen_global(CodeGenerator *cg, ASTNode *node, Variable *var) {
     CType type = var->type;
     ASTNode *init = node->data.var_decl.initializer;
     const char *name = var->name;
     int align = var->align > type_align(type) ? var->align : type_align(type);
     if (align < 8) align = 8;
-    bool in_bss = !init && !IS_MACOS(cg);       // takes no space in the file
+    bool in_bss = !init && !IS_MACOS(cg) && !var->section;      // takes no space in the file
 
     codegen_emit(cg, "");
     if (in_bss) codegen_emit(cg, ".bss");
+    if (var->section) emit_section(cg, node, var->section, false);
     if (!var->is_static && (IS_MACOS(cg) || !var->is_weak)) codegen_emit(cg, ".globl %s%s", sym_prefix(cg), name);
     if (var->is_weak) codegen_emit(cg, "%s %s%s", IS_MACOS(cg) ? ".weak_definition" : ".weak", sym_prefix(cg), name);
     codegen_emit(cg, ".p2align %d", size_shift(align));
@@ -2778,7 +3449,7 @@ static void gen_global(CodeGenerator *cg, ASTNode *node, Variable *var) {
     }
     free(list.items);
     if (object_size(type) > at) codegen_emit(cg, "    .zero %ld", object_size(type) - at);
-    if (in_bss) codegen_emit(cg, ".data");
+    if (in_bss || var->section) codegen_emit(cg, ".data");
 }
 
 /**

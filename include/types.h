@@ -373,6 +373,7 @@ typedef enum {
     AST_SWITCH_STATEMENT,
     AST_CASE_STATEMENT,
     AST_DEFAULT_STATEMENT,
+    AST_VA_ARG,                 // va_arg(operand, type), stored like a cast
 
     // Special
     AST_PROGRAM
@@ -508,6 +509,13 @@ typedef struct RecordField {
     long offset;
 } RecordField;
 
+/** One operand of inline assembly: [name] "constraint" (value). */
+typedef struct AsmOperand {
+    char *name;                 // NULL when it has none
+    char *constraint;
+    struct ASTNode *value;
+} AsmOperand;
+
 typedef enum {
     RECORD_STRUCT,              // or a union
     RECORD_ARRAY,               // an array inside another one, or behind a pointer
@@ -553,6 +561,8 @@ struct ASTNode {
     bool is_extern;
     bool is_inline;
     bool is_used;                // called, or has the used attribute
+    char *section;               // from a section attribute, or NULL
+    char *register_name;         // of register int x asm("x0"), or NULL
     struct ASTNode *next_declared;  // the next variable in "int a, b;" outside functions
     int align;                   // from an aligned attribute, or 0
     RecordType *record;          // the type, when it is a struct, union, array or function
@@ -640,6 +650,11 @@ struct ASTNode {
         // its C escapes, like a string literal's.
         struct {
             char *code;
+            bool has_operands;              // written with a ':', so '%' is special in the code
+            struct AsmOperand *operands;    // the outputs come first
+            int operand_count, output_count;
+            char **clobbers;
+            int clobber_count;
         } asm_stmt;
 
         struct {
@@ -891,6 +906,7 @@ typedef struct Lexer {
     size_t input_length;
     bool objc_mode;              // Enable Objective-C syntax
     bool char_unsigned;          // Plain char is unsigned on the target
+    int va_list_kind;            // The target's va_list: 0 for char *, 1 for x86-64, 2 for arm64
     int pack;                    // Set by #pragma pack, 0 when there is none
     int pack_stack[32];
     int pack_depth;

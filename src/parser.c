@@ -14,6 +14,7 @@ static ASTNode *parser_create_assignment(ASTNode *target, TokenType op, ASTNode 
 static void parser_skip_member(Parser *parser);
 static ASTNode *parser_parse_postfix(Parser *parser, ASTNode *primary);
 static ASTNode *parser_parse_conditional_expression(Parser *parser);
+static ASTNode *parser_parse_comma_expression(Parser *parser);
 static void parser_parse_arguments(Parser *parser, ASTNode *call);
 
 // Words that are C keywords but that kcc does not handle yet. Without this
@@ -21,7 +22,7 @@ static void parser_parse_arguments(Parser *parser, ASTNode *call);
 static bool parser_reject_reserved(Parser *parser) {
     static const char *reserved[] = {
         "auto", "case", "default", "do", "double", "float", "goto",
-        "inline", "register", "restrict", "switch",
+        "inline", "restrict", "switch",
         "__attribute__", NULL
     };
     if (parser->current_token.type != TOKEN_IDENTIFIER) return false;
@@ -40,6 +41,7 @@ typedef struct {
     bool weak;
     bool used;
     int align;
+    char *section;      // belongs to whoever reads the attributes
 } Attributes;
 
 typedef struct TypeName {
@@ -119,6 +121,32 @@ static void parser_leave_scope(Parser *parser, TypeScope outer) {
 
 // System headers are skipped, so the types they are most often used for are
 // known from the start. A program can still define them itself.
+// The va_list that the target's C library uses
+static TypeSpec parser_va_list_type(Parser *parser) {
+    int kind = parser->lexer->va_list_kind;
+    if (!kind) return (TypeSpec){TYPE_CHAR, 1, 0, NULL};
+    static const struct { const char *name; DataType base; int depth; } members[2][5] = {
+        {{"gp_offset", TYPE_UNSIGNED_INT, 0}, {"fp_offset", TYPE_UNSIGNED_INT, 0},
+         {"overflow_arg_area", TYPE_VOID, 1}, {"reg_save_area", TYPE_VOID, 1}, {NULL, TYPE_VOID, 0}},
+        {{"__stack", TYPE_VOID, 1}, {"__gr_top", TYPE_VOID, 1}, {"__vr_top", TYPE_VOID, 1},
+         {"__gr_offs", TYPE_INT, 0}, {"__vr_offs", TYPE_INT, 0}},
+    };
+    // Both names have to be the same type
+    TypeName *known = parser_find_name(parser, "__builtin_va_list");
+    if (known) return known->type;
+    RecordType *record = type_add(&parser->records, RECORD_STRUCT, (TypeSpec){TYPE_UNKNOWN, 0, 0, NULL});
+    record->fields = calloc(5, sizeof(RecordField));
+    if (!record->fields) error_fatal("Memory allocation failed");
+    for (int i = 0; i < 5 && members[kind - 1][i].name; i++) {
+        TypeSpec type = {members[kind - 1][i].base, members[kind - 1][i].depth, 0, NULL};
+        record->fields[record->field_count++] = (RecordField){
+            strdup(members[kind - 1][i].name), type.base, type.depth, 0, NULL, 0, record->size};
+        record->size += type_spec_size(type);
+    }
+    record->align = 8;
+    return (TypeSpec){TYPE_STRUCT, 0, kind == 1 ? 1 : 0, record};
+}
+
 static void parser_add_standard_types(Parser *parser) {
     static const struct { const char *name; DataType type; } types[] = {
         {"int8_t", TYPE_SIGNED_CHAR},    {"uint8_t", TYPE_UNSIGNED_CHAR},
@@ -132,6 +160,8 @@ static void parser_add_standard_types(Parser *parser) {
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
         parser_add_name(parser, types[i].name, (TypeSpec){types[i].type, 0, 0, NULL}, true);
     }
+    parser_add_name(parser, "__builtin_va_list", parser_va_list_type(parser), true);
+    parser_add_name(parser, "va_list", parser_va_list_type(parser), true);
     parser->type_scope_start = parser->type_name_count;
 }
 
@@ -202,6 +232,14 @@ static void parser_parse_attributes(Parser *parser, Attributes *attributes) {
                 } else if (align > attributes->align) {
                     attributes->align = (int)align;
                 }
+            } else if (strcmp(name, "section") == 0 && parser_match(parser, TOKEN_LPAREN)) {
+                parser_advance(parser);
+                if (parser_match(parser, TOKEN_STRING)) {
+                    free(attributes->section);
+                    attributes->section = strdup(parser->current_token.value);
+                }
+                parser_expect(parser, TOKEN_STRING);
+                parser_expect(parser, TOKEN_RPAREN);
             } else if (!is_ignored) {
                 error_syntax(line, column, "The attribute '%s' is not supported", name);
             }
@@ -270,11 +308,35 @@ static const char *parser_shared_member(RecordType *record, RecordType *added) {
 
 static TypeSpec parser_parse_named_type(Parser *parser, TypeSpec base, char **name);
 
+// Checks "_Static_assert(condition, "message");" and returns false if there is none
+static bool parser_parse_static_assert(Parser *parser) {
+    if (!parser_match(parser, TOKEN_IDENTIFIER) ||
+        strcmp(parser->current_token.value, "_Static_assert") != 0) return false;
+    int line = parser->current_token.line, column = parser->current_token.column;
+    parser_advance(parser);
+    parser_expect(parser, TOKEN_LPAREN);
+    long value = 0;
+    bool known = parser_parse_constant(parser, &value, NULL);
+    char message[128] = "";
+    if (parser_match(parser, TOKEN_COMMA)) {
+        parser_advance(parser);
+        if (parser_match(parser, TOKEN_STRING)) snprintf(message, sizeof(message), ": %s", parser->current_token.value);
+        do {
+            parser_expect(parser, TOKEN_STRING);
+        } while (parser_match(parser, TOKEN_STRING));
+    }
+    if (known && !value) error_syntax(line, column, "Static assertion failed%s", message);
+    parser_expect(parser, TOKEN_RPAREN);
+    parser_expect(parser, TOKEN_SEMICOLON);
+    return true;
+}
+
 // Parses the members between '{' and '}'
 static void parser_parse_members(Parser *parser, RecordType *record) {
     parser_expect(parser, TOKEN_LBRACE);
     while (!parser_match(parser, TOKEN_RBRACE) && !parser_match(parser, TOKEN_EOF)) {
         int line = parser->current_token.line, column = parser->current_token.column;
+        if (parser_parse_static_assert(parser)) continue;
         if (!parser_starts_type(parser, parser->current_token)) {
             if (!parser_reject_reserved(parser)) {
                 error_syntax(line, column, "Expected the type of a member");
@@ -743,6 +805,8 @@ static ASTNode *parser_parse_parameters(Parser *parser, const char *name) {
             break;
         }
 
+        if (parser_match(parser, TOKEN_IDENTIFIER) &&
+            strcmp(parser->current_token.value, "register") == 0) parser_advance(parser);
         parser_parse_type_qualifiers(parser);
         if (!parser_starts_type(parser, parser->current_token)) {
             if (!parser_reject_reserved(parser)) {
@@ -767,6 +831,8 @@ static ASTNode *parser_parse_parameters(Parser *parser, const char *name) {
             type.array = 0;
             type.depth++;
         }
+        if (type.base == TYPE_VOID && !type.depth && !type.record && !declarator.name &&
+            !signature->param_count && parser_match(parser, TOKEN_RPAREN)) break;     // a typedef for void
         if (declarator.name) parser_hide_type(parser, declarator.name);
         Attributes ignored = {0};
         parser_parse_attributes(parser, &ignored);
@@ -834,6 +900,14 @@ static ASTNode *parser_parse_declarator(Parser *parser, TypeSpec type, TypeQuali
         node->is_array = type.array != 0;
         node->array_size = type.array > 0 ? type.array : 0;     // or the initializer decides
         node->record = type.record;
+        if (parser_match(parser, TOKEN_ASM)) {
+            // The register to use when the variable is an operand of asm
+            parser_advance(parser);
+            parser_expect(parser, TOKEN_LPAREN);
+            if (parser_match(parser, TOKEN_STRING)) node->register_name = strdup(parser->current_token.value);
+            parser_expect(parser, TOKEN_STRING);
+            parser_expect(parser, TOKEN_RPAREN);
+        }
         parser_parse_attributes(parser, &attributes);
         node->align = attributes.align;
         if (parser_match(parser, TOKEN_ASSIGN)) {
@@ -843,6 +917,7 @@ static ASTNode *parser_parse_declarator(Parser *parser, TypeSpec type, TypeQuali
         }
     }
     node->is_weak = attributes.weak;
+    node->section = attributes.section;
     node->line = declarator.line;
     node->column = declarator.column;
     free(declarator.name);
@@ -1084,7 +1159,7 @@ ASTNode *parser_parse_program(Parser *parser) {
 
 // What can come before or after the type in a declaration
 typedef struct {
-    bool is_static, is_extern, is_inline;
+    bool is_static, is_extern, is_inline, is_register;
     TypeQualifier qualifiers;
     Attributes attributes;
 } Specifiers;
@@ -1099,6 +1174,8 @@ static void parser_parse_specifiers(Parser *parser, Specifiers *specifiers) {
         } else if (strcmp(word, "inline") == 0 || strcmp(word, "__inline") == 0 ||
                    strcmp(word, "__inline__") == 0) {
             specifiers->is_inline = true;
+        } else if (strcmp(word, "register") == 0) {
+            specifiers->is_register = true;
         } else if (strcmp(word, "__attribute__") == 0 || strcmp(word, "__attribute") == 0) {
             parser_parse_attributes(parser, &specifiers->attributes);
             continue;
@@ -1114,6 +1191,7 @@ static void parser_parse_specifiers(Parser *parser, Specifiers *specifiers) {
 
 // Parses a declaration, outside a function or inside one
 ASTNode *parser_parse_declaration(Parser *parser) {
+    if (parser_parse_static_assert(parser)) return ast_create_struct(NULL);
     Specifiers specifiers = {0};
     int start_line = parser->current_token.line, start_column = parser->current_token.column;
     parser_parse_specifiers(parser, &specifiers);
@@ -1150,6 +1228,10 @@ ASTNode *parser_parse_declaration(Parser *parser) {
         node->is_static = specifiers.is_static;
         node->is_extern = specifiers.is_extern;
         node->is_weak |= specifiers.attributes.weak;
+        if (specifiers.attributes.section && !node->section) node->section = strdup(specifiers.attributes.section);
+        if (node->register_name && (!specifiers.is_register || node->is_static || node->is_extern)) {
+            error_syntax(node->line, node->column, "asm(\"%s\") is only supported on a register variable", node->register_name);
+        }
         *link = node;
         link = &node->next_declared;
         if (node->type == AST_FUNCTION_DECLARATION) {
@@ -1659,6 +1741,74 @@ static ASTNode *parser_parse_number(Parser *parser) {
     return ast_create_number((long)value, type);
 }
 
+// Finds a member, also inside anonymous ones, and adds up its offset
+static RecordField *parser_member_offset(RecordType *record, const char *name, long *offset) {
+    RecordField *field = parser_find_field(record, name);
+    if (!field) return NULL;
+    *offset += field->offset;
+    return field->name ? field : parser_member_offset(field->record, name, offset);
+}
+
+// Parses offsetof(type, member.member[index])
+static ASTNode *parser_parse_offsetof(Parser *parser) {
+    int line = parser->current_token.line, column = parser->current_token.column;
+    long offset = 0;
+    parser_advance(parser);
+    parser_expect(parser, TOKEN_LPAREN);
+    TypeSpec type = {TYPE_INT, 0, 0, NULL};
+    if (parser_starts_type(parser, parser->current_token)) type = parser_parse_type_name(parser);
+    parser_expect(parser, TOKEN_COMMA);
+    bool first = true, failed = false;
+    while (!failed && !parser_match(parser, TOKEN_RPAREN) && !parser_match(parser, TOKEN_EOF)) {
+        if (!first && parser_match(parser, TOKEN_LBRACKET)) {
+            long index = 0;
+            parser_advance(parser);
+            failed = !parser_parse_constant(parser, &index, NULL) || !type.array;
+            parser_expect(parser, TOKEN_RBRACKET);
+            type.array = 0;
+            if (type.record && type.record->kind == RECORD_ARRAY && !type.depth) type = type.record->inner;
+            offset += index * type_spec_size(type);
+            continue;
+        }
+        if (!first) parser_expect(parser, TOKEN_DOT);
+        first = false;
+        bool is_record = type.record && type.record->kind == RECORD_STRUCT && !type.depth && !type.array;
+        RecordField *field = is_record && parser_match(parser, TOKEN_IDENTIFIER) ?
+                             parser_member_offset(type.record, parser->current_token.value, &offset) : NULL;
+        failed = !field;
+        if (field) type = (TypeSpec){field->base, field->depth, field->array, field->record};
+        parser_advance(parser);
+    }
+    if (failed || first) error_syntax(line, column, "offsetof needs a struct and one of its members");
+    while (failed && !parser_match(parser, TOKEN_RPAREN) && !parser_match(parser, TOKEN_EOF)) parser_advance(parser);
+    parser_expect(parser, TOKEN_RPAREN);
+    return ast_create_number(offset, TYPE_UNSIGNED_LONG);
+}
+
+// Parses va_arg(list, type)
+static ASTNode *parser_parse_va_arg(Parser *parser) {
+    ASTNode *node = calloc(1, sizeof(ASTNode));
+    if (!node) error_fatal("Memory allocation failed");
+    node->type = AST_VA_ARG;
+    node->line = parser->current_token.line;
+    node->column = parser->current_token.column;
+    parser_advance(parser);
+    parser_expect(parser, TOKEN_LPAREN);
+    node->data.cast_expr.operand = parser_parse_expression(parser);
+    parser_expect(parser, TOKEN_COMMA);
+    TypeSpec type = {TYPE_INT, 0, 0, NULL};
+    if (parser_starts_type(parser, parser->current_token)) type = parser_parse_type_name(parser);
+    else error_syntax(parser->current_token.line, parser->current_token.column, "va_arg needs a type");
+    if (type.array || parser_is_function_type(type)) {
+        error_syntax(node->line, node->column, "va_arg cannot give an array or a function");
+    }
+    node->data.cast_expr.target_type = type.base;
+    node->pointer_depth = type.depth;
+    node->record = type.record;
+    parser_expect(parser, TOKEN_RPAREN);
+    return node;
+}
+
 ASTNode *parser_parse_primary_expression(Parser *parser) {
     ASTNode *primary = NULL;
 
@@ -1719,6 +1869,15 @@ ASTNode *parser_parse_primary_expression(Parser *parser) {
         }
         case TOKEN_IDENTIFIER: {
             parser_reject_reserved(parser);
+            if (parser->peek_token.type == TOKEN_LPAREN) {
+                const char *word = parser->current_token.value;
+                if (strcmp(word, "__builtin_offsetof") == 0 || strcmp(word, "offsetof") == 0) {
+                    return parser_parse_offsetof(parser);
+                }
+                if (strcmp(word, "__builtin_va_arg") == 0 || strcmp(word, "va_arg") == 0) {
+                    return parser_parse_va_arg(parser);
+                }
+            }
             TypeName *constant = parser_find_name(parser, parser->current_token.value);
             if (constant && constant->is_constant) {
                 primary = ast_create_number(constant->value, constant->type.base);
@@ -1735,7 +1894,7 @@ ASTNode *parser_parse_primary_expression(Parser *parser) {
         }
         case TOKEN_LPAREN: {
             parser_advance(parser);
-            primary = parser_parse_expression(parser);
+            primary = parser_parse_comma_expression(parser);
             parser_expect(parser, TOKEN_RPAREN);
             break;
         }
@@ -1898,7 +2057,9 @@ static bool parser_starts_declaration(Parser *parser) {
            parser_match(parser, TOKEN_TYPEDEF) || parser_starts_type(parser, parser->current_token) ||
            (parser_match(parser, TOKEN_IDENTIFIER) &&
             (strcmp(parser->current_token.value, "__attribute__") == 0 ||
-             strcmp(parser->current_token.value, "__attribute") == 0));
+             strcmp(parser->current_token.value, "__attribute") == 0 ||
+             strcmp(parser->current_token.value, "_Static_assert") == 0 ||
+             strcmp(parser->current_token.value, "register") == 0));
 }
 
 // Parses the statement after "name:", "case value:" or "default:"
@@ -1922,7 +2083,7 @@ static ASTNode *parser_parse_named_statement(Parser *parser) {
         node->data.while_stmt.body = parser_parse_statement(parser);
         parser_expect(parser, TOKEN_WHILE);
         parser_expect(parser, TOKEN_LPAREN);
-        node->data.while_stmt.condition = parser_parse_expression(parser);
+        node->data.while_stmt.condition = parser_parse_comma_expression(parser);
         parser_expect(parser, TOKEN_RPAREN);
         parser_expect(parser, TOKEN_SEMICOLON);
         return node;
@@ -1931,7 +2092,7 @@ static ASTNode *parser_parse_named_statement(Parser *parser) {
         ASTNode *node = parser_create_statement(AST_SWITCH_BLOCK, at);
         parser_advance(parser);
         parser_expect(parser, TOKEN_LPAREN);
-        node->data.while_stmt.condition = parser_parse_expression(parser);
+        node->data.while_stmt.condition = parser_parse_comma_expression(parser);
         parser_expect(parser, TOKEN_RPAREN);
         node->data.while_stmt.body = parser_parse_statement(parser);
         return node;
@@ -2137,7 +2298,7 @@ ASTNode *parser_parse_compound_statement(Parser *parser) {
 
 
 ASTNode *parser_parse_expression_statement(Parser *parser) {
-    ASTNode *expr = parser_parse_expression(parser);
+    ASTNode *expr = parser_parse_comma_expression(parser);
     parser_expect(parser, TOKEN_SEMICOLON);
     return ast_create_expression_stmt(expr);
 }
@@ -2147,7 +2308,7 @@ ASTNode *parser_parse_return_statement(Parser *parser) {
 
     ASTNode *expr = NULL;
     if (!parser_match(parser, TOKEN_SEMICOLON)) {
-        expr = parser_parse_expression(parser);
+        expr = parser_parse_comma_expression(parser);
     }
 
     parser_expect(parser, TOKEN_SEMICOLON);
@@ -2159,7 +2320,7 @@ ASTNode *parser_parse_if_statement(Parser *parser) {
     parser_advance(parser); // consume 'if'
 
     parser_expect(parser, TOKEN_LPAREN);
-    ASTNode *condition = parser_parse_expression(parser);
+    ASTNode *condition = parser_parse_comma_expression(parser);
     parser_expect(parser, TOKEN_RPAREN);
 
     ASTNode *then_stmt = parser_parse_statement(parser);
@@ -2173,6 +2334,20 @@ ASTNode *parser_parse_if_statement(Parser *parser) {
     return ast_create_if_stmt(condition, then_stmt, else_stmt);
 }
 
+
+// Parses "a, b" as well, where a comma doesn't separate arguments or values
+static ASTNode *parser_parse_comma_expression(Parser *parser) {
+    ASTNode *left = parser_parse_expression(parser);
+    while (left && parser_match(parser, TOKEN_COMMA)) {
+        int line = parser->current_token.line, column = parser->current_token.column;
+        parser_advance(parser);
+        left = ast_create_binary_expr(TOKEN_COMMA, left, parser_parse_expression(parser));
+        if (!left) error_fatal("Memory allocation failed");
+        left->line = line;
+        left->column = column;
+    }
+    return left;
+}
 
 ASTNode *parser_parse_expression(Parser *parser) {
     return parser_parse_assignment_expression(parser);
@@ -2232,7 +2407,7 @@ static ASTNode *parser_parse_conditional_expression(Parser *parser) {
     if (!parser_match(parser, TOKEN_QUESTION)) return condition;
 
     parser_advance(parser);
-    ASTNode *then_expr = parser_parse_expression(parser);
+    ASTNode *then_expr = parser_parse_comma_expression(parser);
     parser_expect(parser, TOKEN_COLON);
     ASTNode *else_expr = parser_parse_conditional_expression(parser);
     return ast_create_ternary(condition, then_expr, else_expr);
@@ -2510,7 +2685,7 @@ ASTNode *parser_parse_while_statement(Parser *parser) {
     parser_advance(parser); // consume 'while'
 
     parser_expect(parser, TOKEN_LPAREN);
-    ASTNode *condition = parser_parse_expression(parser);
+    ASTNode *condition = parser_parse_comma_expression(parser);
     parser_expect(parser, TOKEN_RPAREN);
 
     ASTNode *body = parser_parse_statement(parser);
@@ -2521,52 +2696,75 @@ ASTNode *parser_parse_while_statement(Parser *parser) {
 // asm("..."), optionally with volatile. Of the extended form only a list of
 // changed registers is accepted: no value is kept in a register between
 // statements, so it can be ignored. Operands can't, so they are an error.
+// Parses strings that stand next to each other
+static char *parser_parse_strings(Parser *parser, const char *place) {
+    char *text = strdup("");
+    if (!text) error_fatal("Memory allocation failed");
+    if (!parser_match(parser, TOKEN_STRING)) {
+        error_syntax(parser->current_token.line, parser->current_token.column, "Expected a string in %s", place);
+    }
+    while (parser_match(parser, TOKEN_STRING)) {
+        const char *more = parser->current_token.value;
+        text = realloc(text, strlen(text) + strlen(more) + 1);
+        if (!text) error_fatal("Memory allocation failed");
+        strcat(text, more);
+        parser_advance(parser);
+    }
+    return text;
+}
+
+// Parses: asm("code" : outputs : inputs : "changed registers");
 ASTNode *parser_parse_asm_statement(Parser *parser) {
     int line = parser->current_token.line, column = parser->current_token.column;
     parser_advance(parser);
     parser_parse_type_qualifiers(parser);
-    parser_expect(parser, TOKEN_LPAREN);
+    if (!parser_match(parser, TOKEN_LPAREN)) {
+        error_syntax(line, column, "Only volatile can follow asm");
+        parser_skip_member(parser);
+        return NULL;
+    }
+    parser_advance(parser);
 
-    char *code = strdup("");
-    if (!code) error_fatal("Memory allocation failed");
-    if (!parser_match(parser, TOKEN_STRING)) {
-        error_syntax(parser->current_token.line, parser->current_token.column,
-                     "Expected a string in asm");
-    }
-    while (parser_match(parser, TOKEN_STRING)) {
-        const char *text = parser->current_token.value;
-        code = realloc(code, strlen(code) + strlen(text) + 1);
-        if (!code) error_fatal("Memory allocation failed");
-        strcat(code, text);
-        parser_advance(parser);
-    }
-
-    int colons = 0;
-    while (parser_match(parser, TOKEN_COLON)) {
-        colons++;
-        parser_advance(parser);
-    }
-    while (colons == 3 && parser_match(parser, TOKEN_STRING)) {
-        parser_advance(parser);
-        if (parser_match(parser, TOKEN_COMMA)) parser_advance(parser);
-    }
-    if (colons && !parser_match(parser, TOKEN_RPAREN)) {
-        error_syntax(parser->current_token.line, parser->current_token.column,
-                     "Operands in asm are not supported");
-        while (!parser_match(parser, TOKEN_SEMICOLON) && !parser_match(parser, TOKEN_EOF)) {
-            parser_advance(parser);
-        }
-    } else {
-        parser_expect(parser, TOKEN_RPAREN);
-    }
-    parser_expect(parser, TOKEN_SEMICOLON);
-
+    char *code = parser_parse_strings(parser, "asm");
     ASTNode *node = ast_create_asm_stmt(code);
     free(code);
-    if (node) {
-        node->line = line;
-        node->column = column;
+    if (!node) error_fatal("Memory allocation failed");
+    node->line = line;
+    node->column = column;
+
+    for (int part = 0; part < 3 && parser_match(parser, TOKEN_COLON); part++) {
+        parser_advance(parser);
+        node->data.asm_stmt.has_operands = true;
+        while (parser_match(parser, TOKEN_STRING) || (part < 2 && parser_match(parser, TOKEN_LBRACKET))) {
+            if (part == 2) {
+                int count = node->data.asm_stmt.clobber_count++;
+                node->data.asm_stmt.clobbers = realloc(node->data.asm_stmt.clobbers, (size_t)(count + 1) * sizeof(char *));
+                if (!node->data.asm_stmt.clobbers) error_fatal("Memory allocation failed");
+                node->data.asm_stmt.clobbers[count] = parser_parse_strings(parser, "asm");
+            } else {
+                AsmOperand operand = {0};
+                if (parser_match(parser, TOKEN_LBRACKET)) {
+                    parser_advance(parser);
+                    if (parser_match(parser, TOKEN_IDENTIFIER)) operand.name = strdup(parser->current_token.value);
+                    parser_expect(parser, TOKEN_IDENTIFIER);
+                    parser_expect(parser, TOKEN_RBRACKET);
+                }
+                operand.constraint = parser_parse_strings(parser, "asm");
+                parser_expect(parser, TOKEN_LPAREN);
+                operand.value = parser_parse_comma_expression(parser);
+                parser_expect(parser, TOKEN_RPAREN);
+                int count = node->data.asm_stmt.operand_count++;
+                node->data.asm_stmt.operands = realloc(node->data.asm_stmt.operands, (size_t)(count + 1) * sizeof(AsmOperand));
+                if (!node->data.asm_stmt.operands) error_fatal("Memory allocation failed");
+                node->data.asm_stmt.operands[count] = operand;
+                if (part == 0) node->data.asm_stmt.output_count++;
+            }
+            if (!parser_match(parser, TOKEN_COMMA)) break;
+            parser_advance(parser);
+        }
     }
+    parser_expect(parser, TOKEN_RPAREN);
+    parser_expect(parser, TOKEN_SEMICOLON);
     return node;
 }
 
@@ -2577,27 +2775,22 @@ ASTNode *parser_parse_for_statement(Parser *parser) {
     parser_expect(parser, TOKEN_LPAREN);
 
     ASTNode *init = NULL;
-    if (!parser_match(parser, TOKEN_SEMICOLON)) {
-        if (parser_starts_type(parser, parser->current_token)) {
-            TypeQualifier qualifiers = parser_parse_type_qualifiers(parser);
-            TypeSpec type = parser_parse_base_type(parser);
-            qualifiers |= parser_parse_type_qualifiers(parser);
-            init = parser_parse_declarator(parser, type, qualifiers);
-        } else {
-            init = parser_parse_expression(parser);
-        }
+    if (parser_starts_declaration(parser)) {
+        init = parser_parse_declaration(parser);        // up to the ';'
+    } else {
+        if (!parser_match(parser, TOKEN_SEMICOLON)) init = parser_parse_comma_expression(parser);
+        parser_expect(parser, TOKEN_SEMICOLON);
     }
-    parser_expect(parser, TOKEN_SEMICOLON);
 
     ASTNode *condition = NULL;
     if (!parser_match(parser, TOKEN_SEMICOLON)) {
-        condition = parser_parse_expression(parser);
+        condition = parser_parse_comma_expression(parser);
     }
     parser_expect(parser, TOKEN_SEMICOLON);
 
     ASTNode *update = NULL;
     if (!parser_match(parser, TOKEN_RPAREN)) {
-        update = parser_parse_expression(parser);
+        update = parser_parse_comma_expression(parser);
     }
     parser_expect(parser, TOKEN_RPAREN);
 
@@ -2717,7 +2910,7 @@ ASTNode* parser_parse_array_access(Parser* parser, ASTNode* primary) {
 
         parser_advance(parser); // consume '['
 
-        ASTNode* index = parser_parse_expression(parser);  // Fixed: use correct function name
+        ASTNode* index = parser_parse_comma_expression(parser);  // Fixed: use correct function name
         parser_expect(parser, TOKEN_RBRACKET);
 
         primary = ast_create_array_access(primary, index, line, column);

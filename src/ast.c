@@ -319,6 +319,9 @@ void ast_add_argument(ASTNode *call, ASTNode *argument) {
 void ast_destroy(ASTNode *node) {
     if (!node) return;
 
+    ast_destroy(node->next_declared);
+    free(node->section);
+    free(node->register_name);
     switch (node->type) {
         case AST_PROGRAM:
             for (int i = 0; i < node->data.program.declaration_count; i++) {
@@ -360,6 +363,7 @@ void ast_destroy(ASTNode *node) {
 
         case AST_COMPOUND_LITERAL:
         case AST_CAST_EXPR:
+        case AST_VA_ARG:
             ast_destroy(node->data.cast_expr.operand);
             break;
 
@@ -456,6 +460,14 @@ void ast_destroy(ASTNode *node) {
 
         case AST_ASM_STATEMENT:
             free(node->data.asm_stmt.code);
+            for (int i = 0; i < node->data.asm_stmt.operand_count; i++) {
+                free(node->data.asm_stmt.operands[i].name);
+                free(node->data.asm_stmt.operands[i].constraint);
+                ast_destroy(node->data.asm_stmt.operands[i].value);
+            }
+            free(node->data.asm_stmt.operands);
+            for (int i = 0; i < node->data.asm_stmt.clobber_count; i++) free(node->data.asm_stmt.clobbers[i]);
+            free(node->data.asm_stmt.clobbers);
             break;
 
         case AST_OBJC_INTERFACE:

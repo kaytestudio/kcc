@@ -1,6 +1,8 @@
 // Structs passed to and returned from functions. run_programs.sh also splits
 // this file in two, to link kcc's code with the system compiler's.
+#include <stdarg.h>
 int printf(const char *format, ...);
+int vprintf(const char *format, va_list list);
 
 struct byte { unsigned char c; };
 struct odd { char c[3]; };
@@ -28,6 +30,9 @@ struct cells { char kind; short rows[2][3]; };
 #pragma pack(pop)
 typedef struct cells (*change)(struct cells, int (*)[2]);
 extern change changes[2][2];
+long take(int a, struct twelve b, const char *kinds, ...);
+long take_list(const char *kinds, va_list *list);
+void forward(const char *format, ...);
 int run_changes(change (*table)[2], struct cells cells);
 
 #ifndef CALLER_ONLY
@@ -56,6 +61,37 @@ struct large return_large(struct large a, int b, int c, int d, int e, int f, int
     a.v[1] = b + c + d + e + f + g + h + i;
     a.tail = j.x * j.y;
     return a;
+}
+
+long take_list(const char *kinds, va_list *list) {
+    long total = 0;
+    for (; *kinds; kinds++) {
+        total *= 3;
+        if (*kinds == 'i') total += va_arg(*list, int);
+        if (*kinds == 'l') total += va_arg(*list, long);
+        if (*kinds == 'o') total += va_arg(*list, struct odd).c[2];
+        if (*kinds == 't') total += va_arg(*list, struct twelve).v[2];
+        if (*kinds == 'p') total += va_arg(*list, struct pair).b;
+        if (*kinds == 's') total += va_arg(*list, struct seventeen).c[16];
+        if (*kinds == 'w') total += va_arg(*list, struct wire).port;
+    }
+    return total;
+}
+long take(int a, struct twelve b, const char *kinds, ...) {
+    va_list list, copy;
+    va_start(list, kinds);
+    va_copy(copy, list);
+    long total = a + b.v[1] + take_list(kinds, &list);
+    if (kinds[0] == 'i') total = total * 5 + va_arg(copy, int);
+    va_end(copy);
+    va_end(list);
+    return total;
+}
+void forward(const char *format, ...) {
+    va_list list;
+    va_start(list, format);
+    vprintf(format, list);
+    va_end(list);
 }
 
 static struct cells add_cells(struct cells cells, int (*by)[2]) {
@@ -98,6 +134,11 @@ int main(void) {
     printf("%ld %ld %u %u %d %d %d\n", pair.a, pair.b, wire.length, wire.port, seventeen.c[0], seventeen.c[1],
            seventeen.c[16]);
     printf("%ld %ld %d\n", large.v[1], large.v[4], large.tail);
+    printf("%ld\n", take(1, twelve, "i", -7));
+    printf("%ld\n", take(1, twelve, "iltopi", 1, 2L, twelve, odd, pair, 6));
+    printf("%ld\n", take(1, twelve, "optillswiptol", odd, pair, twelve, 4, 5L, 6L, seventeen, wire, 9, pair, twelve, odd, 13L));
+    printf("%ld\n", take(1, twelve, "llpllwlps", 1L, 2L, pair, 3L, 4L, wire, 5L, pair, seventeen));
+    forward("%d %s %ld %c %d %d %d %d %d %s\n", 1, "two", 3L, '4', 5, 6, 7, 8, 9, "ten");
     struct cells cells = {1, {{2, 3, 4}, {5, 6, 7}}};
     int by[2][2] = {{0, 8}, {9}};
     printf("%d %d %d\n", run_changes(changes, cells), changes[1][1](cells, by).rows[1][2], changes[0][1] == 0);

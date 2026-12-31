@@ -124,19 +124,20 @@ for each CPU and compares the results with the system compiler's.
 - `char`, `short`, `int`, `long` (and `long long`), each also `signed` or `unsigned`, `void`, pointers, arrays (also of arrays, and pointers to them), `const`
 - `enum`, with constants usable in array sizes and initializers
 - `struct` and `union`: nested and anonymous ones, pointers to them, `.` and `->`, assignment, passing and returning them by value, `{...}` initializers with `.member =` and `[index] =`, and `(type){...}`
-- `__attribute__` with `packed`, `aligned(N)` and `weak`; ones that only advise the compiler, such as `format`, are ignored
+- `__attribute__` with `packed`, `aligned(N)`, `section` and `weak`; ones that only advise the compiler, such as `format`, are ignored
 - Pointers to functions: in variables, tables, members, parameters and return types, with and without a `typedef`
 - `#pragma pack`; other pragmas are ignored
 - `static`, `extern` and `inline` functions; `static` variables inside functions; `extern` and repeated declarations of global variables
-- Functions, prototypes, recursion, calls to the C library including `printf`; `__builtin_bswap16`, `32` and `64`
-- `if`, `while`, `do`, `for`, `switch` (also with `case 1 ... 5`), `break`, `continue`, `goto`, `return`; all operators except the comma operator
+- Functions, prototypes, recursion, calls to the C library including `printf`; functions of your own that take `...`, with `va_list`
+- `_Static_assert`, `offsetof`, and the built-ins for swapping bytes, counting zero bits (`ctz`, `clz`) and atomic loads, stores, exchanges, additions and subtractions
+- `if`, `while`, `do`, `for`, `switch` (also with `case 1 ... 5`), `break`, `continue`, `goto`, `return`; all operators
 - `typedef`; `size_t`, `uint8_t` and the other fixed-size types are always known
 - Casts, `sizeof`, constant expressions as array sizes, global variables, string and character literals
-- Inline assembly without operands: `asm("...")`, also with `volatile` and a list of changed registers
+- Inline assembly: `asm("..." : outputs : inputs : changes)` with the constraints `r`, `m`, `i`, digits and the x86-64 register letters, named operands, and `register` variables tied to a register
 - `#define` without parameters, `#if`/`#ifdef`/`#elif`/`#else`, `#include "file"`; system headers are skipped
 
 Not yet supported, and reported as errors: bit-fields,
-`float`, `double`, defining functions with `...`, the comma operator, macros with parameters, operands in inline assembly, and Objective-C.
+`float`, `double`, macros with parameters, and Objective-C.
 
 ### Windows with OpenZinc
 
