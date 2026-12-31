@@ -1,0 +1,79 @@
+ok: bss is zero
+ok: constructors
+ok: heap
+ok: NTSC
+ok: strncpy
+ok: strcmp
+ok: strncmp, strcpy
+ok: memcpy, memmove, memset
+ok: registers in interrupts
+ok: frames
+ok: handler
+ok: wait for VBlank
+ok: wait for its end
+ok: interrupts off
+ok: handler removed
+ok: second CPU off
+ok: second CPU
+ok: pad
+time 1995-11-23 (4) 17:8:59
+machine: time set to 20 26 4c 31 17 08 59
+ok: DMA
+ok: DMA to VDP1
+ok: DMA in parts
+ok: DMA to work RAM
+ok: no DMA from low work RAM
+ok: no DMA to low work RAM
+ok: DMA with a table
+ok: table
+ok: an interrupt for each part
+ok: other interrupts still on
+ok: VDP1 list ends
+machine: VDP1 draws 2 commands
+ok: sample
+pitch 0 7800 5a 69ce 800
+pan 1f 0 f f
+slot 821 1000 0 400 1f 3c1f 37 0 0 0 0 e000
+key 21
+CD audio e59f 8f
+volume 206
+ok: not without cd_init
+ok: cd_init
+disc 'KCC TEST DISC', 45 seconds, type 3, 3 tracks
+track 1: 150 to 550, data
+track 2: 550 to 1550, audio
+track 3: 1550 to 3550, audio
+ok: no track 4
+ok: kinds of tracks
+  ., 4096 bytes, flags 2
+  .., 4096 bytes, flags 2
+  HELLO.TXT, 13 bytes, flags 0
+  DATA, 2048 bytes, flags 2
+  LAST.BIN, 5000 bytes, flags 0
+files: 5
+ok: read a file
+13 bytes: Hello, disc!
+ok: file of 5000 bytes
+ok: nothing after its end
+ok: no such file
+File not found
+ok: directory
+ok: path
+ok: sectors
+ok: sectors with DMA
+ok: 300 sectors to low work RAM
+ok: read in the background
+ok: one at a time
+ok: its end
+ok: aligned buffers only
+ok: sectors of 2352 bytes
+ok: back to the root
+ok: audio
+ok: subcode
+track 2, control 1
+ok: pause
+ok: resume
+ok: stop
+ok: ready
+ok: no disc
+exit 0

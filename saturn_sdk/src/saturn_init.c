@@ -7,8 +7,23 @@
 #include "saturn_vdp2.h"
 #include "saturn_scu.h"
 #include "saturn_scsp.h"
-#include <stdint.h>
-#include <string.h>
+
+// Registers inside the CPU
+#define CPU_CCR     (*(volatile uint8_t*)0xFFFFFE92)    // cache
+#define CPU_WTCSR   (*(volatile uint16_t*)0xFFFFFE80)   // watchdog
+
+#define CACHE_ON    0x01
+#define CACHE_PURGE 0x10
+
+// The tables of interrupt vectors are at the start of the high work RAM, where
+// the boot ROM made them. It also looks there for what the second CPU runs.
+#define FIRST_SCU_VECTOR    0x40
+#define SLAVE_ENTRY         (*(volatile uint32_t*)0x26000250)
+#define SLAVE_STACK         (*(volatile uint32_t*)0x260002AC)
+
+// From crt0.S and the linker script
+extern void (*const saturn_vectors[SATURN_INT_COUNT])(void);
+extern char slave_stack_top[];
 
 // Global tick counter for timing
 static volatile uint32_t g_tick_counter = 0;
@@ -17,127 +32,89 @@ static volatile bool g_vblank_flag = false;
 
 // System state
 static bool g_system_initialized = false;
-static bool g_slave_cpu_enabled = false;
-
-// ============================================================================
-// Target Architecture Detection
-// ============================================================================
-
-// Only enable SH-2 code when explicitly cross-compiling with sh-elf-gcc
-#if defined(__SH2__) && defined(__ELF__) && !defined(__APPLE__) && !defined(__x86_64__) && !defined(__aarch64__)
-    #define TARGET_SH2 1
-    #define INTERRUPT_HANDLER __attribute__((interrupt_handler))
-#else
-    #define TARGET_SH2 0
-    #define INTERRUPT_HANDLER
-#endif
+static volatile bool g_slave_cpu_enabled = false;
+static void (*volatile g_handlers[SATURN_INT_COUNT])(void);
 
 // ============================================================================
 // Low-Level Hardware Initialization
 // ============================================================================
 
 static void saturn_init_cache(void) {
-#if TARGET_SH2
-    volatile uint8_t *ccr = (volatile uint8_t*)0xFFFFFE92;
-    *ccr = 0x01;
-#endif
+    CPU_CCR = 0;
+    CPU_CCR = CACHE_PURGE;
+    CPU_CCR = CACHE_ON;
 }
 
 static void saturn_init_watchdog(void) {
-#if TARGET_SH2
-    volatile uint16_t *wtcsr = (volatile uint16_t*)0xFFFFFE80;
-    volatile uint16_t *wtcnt = (volatile uint16_t*)0xFFFFFE80;
-    *wtcsr = 0xA500;
-    *wtcnt = 0xA500;
-#endif
+    CPU_WTCSR = 0xA500;         // 0xA5 is the key for this register: stop it
 }
 
-static void saturn_init_interrupt_priorities(void) {
-#if TARGET_SH2
-    SCU_IMS &= ~(1 << 0);
-    SCU_IMS &= ~(1 << 1);
-    SCU_IMS |= (1 << 2);
-    SCU_IMS &= ~(1 << 3);
-    SCU_IMS &= ~(1 << 8);
-    SCU_IMS &= ~(1 << 9);
-    SCU_IMS &= ~(1 << 10);
-#endif
+void saturn_purge_cache(void) {
+    CPU_CCR = CACHE_ON | CACHE_PURGE;
 }
 
-static void saturn_init_dma(void) {
-#if TARGET_SH2
-    SCU_D0EN = 0;
-    volatile uint32_t *dma_regs = (volatile uint32_t*)SCU_BASE;
-    for (int ch = 0; ch < 3; ch++) {
-        dma_regs[ch * 8 + 5] = 0;
-    }
-#endif
-}
-
-static void saturn_clear_work_ram(void) {
-#if TARGET_SH2
-    uint32_t *ram = (uint32_t*)(WORK_RAM_LOW + 0x1000);
-    uint32_t count = (0x100000 - 0x1000) / 4;
-    for (uint32_t i = 0; i < count; i++) {
-        ram[i] = 0;
-    }
-    ram = (uint32_t*)WORK_RAM_HIGH;
-    count = (0x100000 - 0x10000) / 4;
-    for (uint32_t i = 0; i < count; i++) {
-        ram[i] = 0;
-    }
-#endif
+void saturn_clear(uint32_t address, uint32_t bytes) {
+    volatile uint32_t *memory = (volatile uint32_t *)address;
+    for (uint32_t i = 0; i < bytes / 4; i++) memory[i] = 0;
 }
 
 // ============================================================================
-// V-Blank Interrupt Handlers
+// Interrupts
 // ============================================================================
 
-INTERRUPT_HANDLER void vblank_in_handler(void) {
+static void vblank_in_handler(void) {
     g_tick_counter++;
     g_frame_counter++;
     g_vblank_flag = true;
-#if TARGET_SH2
-    SCU_IST &= ~(1 << 0);
-#endif
 }
 
-INTERRUPT_HANDLER void vblank_out_handler(void) {
+static void vblank_out_handler(void) {
     g_vblank_flag = false;
-#if TARGET_SH2
-    SCU_IST &= ~(1 << 1);
-#endif
 }
 
-// ============================================================================
-// Assembly Helpers for SH-2
-// ============================================================================
+/** crt0.S calls this for each interrupt of the SCU. */
+void saturn_interrupt(int number) {
+    SCU_IST = ~(1u << number);
+    if (number == SATURN_INT_VBLANK_IN) vblank_in_handler();
+    if (number == SATURN_INT_VBLANK_OUT) vblank_out_handler();
+    void (*handler)(void) = g_handlers[number];
+    if (handler) handler();
+}
 
-static inline void sh2_disable_interrupts(void) {
-#if TARGET_SH2
-    __asm__ volatile("mov.l sr,r0\n\t"
+void saturn_set_interrupt(SaturnInterrupt interrupt, void (*handler)(void)) {
+    if (interrupt >= SATURN_INT_COUNT) return;
+    g_handlers[interrupt] = handler;
+    // The SDK itself needs these two
+    if (interrupt == SATURN_INT_VBLANK_IN || interrupt == SATURN_INT_VBLANK_OUT) return;
+    if (handler) scu_interrupt_enable(1 << interrupt);
+    else scu_interrupt_disable(1 << interrupt);
+}
+
+void saturn_disable_interrupts(void) {
+    __asm__ volatile("stc sr,r0\n\t"
                      "or #0xF0,r0\n\t"
-                     "ldc r0,sr\n\t"
-                     ::: "r0");
-#endif
+                     "ldc r0,sr"
+                     ::: "r0", "memory");
 }
 
-static inline void sh2_enable_interrupts(void) {
-#if TARGET_SH2
-    __asm__ volatile("mov.l sr,r0\n\t"
+void saturn_enable_interrupts(void) {
+    __asm__ volatile("stc sr,r0\n\t"
                      "and #0x0F,r0\n\t"
-                     "ldc r0,sr\n\t"
-                     ::: "r0");
-#endif
+                     "ldc r0,sr"
+                     ::: "r0", "memory");
 }
 
-static inline void sh2_set_vbr(uint32_t addr) {
-#if TARGET_SH2
-    register uint32_t r0 __asm__("r0") = addr;
-    __asm__ volatile("ldc %0,vbr\n\t" : : "r"(r0));
-#else
-    (void)addr;
-#endif
+static void sh2_set_vbr(uint32_t addr) {
+    __asm__ volatile("ldc %0,vbr" : : "r"(addr));
+}
+
+static void saturn_init_interrupts(void) {
+    volatile uint32_t *vectors = (volatile uint32_t *)UNCACHED(WORK_RAM_HIGH);
+    for (int i = 0; i < SATURN_INT_COUNT; i++) {
+        vectors[FIRST_SCU_VECTOR + i] = (uint32_t)saturn_vectors[i];
+    }
+    sh2_set_vbr(WORK_RAM_HIGH);
+    scu_interrupt_enable(1 << SATURN_INT_VBLANK_IN | 1 << SATURN_INT_VBLANK_OUT);
 }
 
 // ============================================================================
@@ -149,43 +126,33 @@ void saturn_init(void) {
         return;
     }
 
-    sh2_disable_interrupts();
+    saturn_disable_interrupts();
     saturn_init_watchdog();
     saturn_init_cache();
-    saturn_clear_work_ram();
-
-    smpc_init();
-    smpc_master_on();
 
     scu_init();
-    saturn_init_interrupt_priorities();
-    saturn_init_dma();
+    smpc_init();
 
     vdp1_init();
     vdp2_init();
     scsp_init();
 
-#if TARGET_SH2
-    volatile uint32_t *vectors = (volatile uint32_t*)0x06000000;
-    vectors[0x40/4] = (uint32_t)(uintptr_t)vblank_in_handler;
-    vectors[0x44/4] = (uint32_t)(uintptr_t)vblank_out_handler;
-    sh2_set_vbr(WORK_RAM_HIGH);
-#endif
-
-    sh2_enable_interrupts();
+    saturn_init_interrupts();
+    saturn_enable_interrupts();
     g_system_initialized = true;
 }
 
-void saturn_init_slave(void) {
+void saturn_init_slave(void (*entry)(void)) {
     if (g_slave_cpu_enabled) {
         return;
     }
-#if TARGET_SH2
+    // The boot ROM starts it with these
+    smpc_slave_off();
+    smpc_wait_ready();
+    SLAVE_ENTRY = (uint32_t)entry;
+    SLAVE_STACK = (uint32_t)slave_stack_top;
     smpc_slave_on();
-    volatile uint32_t *slave_entry = (volatile uint32_t*)0x06000310;
-    extern void _slave_entry(void);
-    *slave_entry = (uint32_t)(uintptr_t)_slave_entry;
-#endif
+    smpc_wait_ready();
     g_slave_cpu_enabled = true;
 }
 
@@ -206,11 +173,10 @@ uint32_t saturn_get_frame_count(void) {
 }
 
 void saturn_delay_ms(uint32_t ms) {
-    uint32_t frames = (ms * 60) / 1000;
+    uint32_t rate = saturn_is_pal() ? 50 : 60;
+    uint32_t frames = ms / 1000 * rate + (ms % 1000 * rate + 999) / 1000;
     uint32_t start = g_frame_counter;
-    while ((g_frame_counter - start) < frames) {
-        saturn_wait_vblank_in();
-    }
+    while ((g_frame_counter - start) < frames) { }
 }
 
 bool saturn_is_initialized(void) {
@@ -218,20 +184,13 @@ bool saturn_is_initialized(void) {
 }
 
 bool saturn_is_pal(void) {
-#if TARGET_SH2
-    return (VDP2_TVSTAT & 0x0001) != 0;
-#else
-    return false;
-#endif
+    return (VDP2_TVSTAT & VDP2_STAT_PAL) != 0;
 }
 
 bool saturn_is_ntsc(void) {
-#if TARGET_SH2
-    return (VDP2_TVSTAT & 0x0000) != 0;
-#else
-    return false;
-#endif
+    return !saturn_is_pal();
 }
+
 bool saturn_is_slave_enabled(void) {
     return g_slave_cpu_enabled;
 }

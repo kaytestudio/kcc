@@ -4,15 +4,14 @@
 #ifndef SATURN_CD_H
 #define SATURN_CD_H
 
-#include <stdint.h>
-#include <stdbool.h>
+#include "saturn.h"
 
 // ============================================================================
 // CD File Information
 // ============================================================================
 
 typedef struct {
-    char name[32];          // File name
+    char name[32];         // File name, without its version
     uint32_t fad;          // Frame Address (starting sector)
     uint32_t size;         // File size in bytes
     uint8_t flags;         // File flags (directory, hidden, etc.)
@@ -118,7 +117,7 @@ void cd_resume(void);
 void cd_stop(void);
 
 /**
- * Set audio volume
+ * Set the volume of audio tracks
  * @param volume Volume level (0-255)
  */
 void cd_set_volume(uint8_t volume);
@@ -148,11 +147,17 @@ bool cd_read_sector(uint32_t fad, void *buffer, uint32_t num_sectors);
  * @param fad Starting frame address
  * @param buffer Destination buffer
  * @param num_sectors Number of sectors
- * @param callback Function to call when complete
+ * @param callback Function to call when complete, from cd_update (can be NULL)
  * Returns: true if read started successfully
  */
 bool cd_read_sector_async(uint32_t fad, void *buffer, uint32_t num_sectors,
                           void (*callback)(bool success));
+
+/**
+ * Goes on with an asynchronous read. Call it every frame while one is active.
+ * Returns: true while there is more to read
+ */
+bool cd_update(void);
 
 // ============================================================================
 // File System Functions
@@ -263,7 +268,7 @@ void cd_fad_to_msf(uint32_t fad, uint8_t *min, uint8_t *sec, uint8_t *frame);
 
 /**
  * Get disc information
- * @param title Buffer for disc title (can be NULL)
+ * @param title Buffer of 33 characters for the disc title (can be NULL)
  * @param total_time Total disc time in seconds (can be NULL)
  */
 void cd_get_disc_info(char *title, uint32_t *total_time);
@@ -285,10 +290,22 @@ uint8_t cd_get_disc_type(void);
 void cd_set_sector_size(uint8_t mode);
 
 /**
- * Get CD status register value
- * Returns: Status register value
+ * Get the status of the drive
+ * Returns: One of CD_STATUS_...
  */
 uint16_t cd_get_status(void);
+
+#define CD_STATUS_BUSY      0x00
+#define CD_STATUS_PAUSE     0x01
+#define CD_STATUS_STANDBY   0x02
+#define CD_STATUS_PLAY      0x03
+#define CD_STATUS_SEEK      0x04
+#define CD_STATUS_SCAN      0x05
+#define CD_STATUS_OPEN      0x06
+#define CD_STATUS_NO_DISC   0x07
+#define CD_STATUS_RETRY     0x08
+#define CD_STATUS_ERROR     0x09
+#define CD_STATUS_FATAL     0x0A
 
 /**
  * Wait for CD operation to complete
@@ -310,10 +327,10 @@ typedef struct {
     uint8_t control_adr;
     uint8_t track_number;
     uint8_t index;
-    uint8_t min;
+    uint8_t min;           // In the track
     uint8_t sec;
     uint8_t frame;
-    uint8_t abs_min;
+    uint8_t abs_min;       // On the disc
     uint8_t abs_sec;
     uint8_t abs_frame;
 } CDSubcodeQ;
@@ -361,32 +378,11 @@ const char* cd_get_error_string(CDError error);
 /**
  * Read sectors using DMA
  * @param fad Starting frame address
- * @param buffer Destination buffer (must be in appropriate memory region)
+ * @param buffer Destination buffer (without DMA if it is in the low work RAM)
  * @param num_sectors Number of sectors
  * Returns: true on success
  */
 bool cd_read_sector_dma(uint32_t fad, void *buffer, uint32_t num_sectors);
-
-// ============================================================================
-// CD-ROM XA (eXtended Architecture) Functions
-// ============================================================================
-
-/**
- * Enable CD-ROM XA mode
- */
-void cd_enable_xa(void);
-
-/**
- * Disable CD-ROM XA mode
- */
-void cd_disable_xa(void);
-
-/**
- * Play XA audio track
- * @param track Track number
- * Returns: true on success
- */
-bool cd_play_xa_audio(uint8_t track);
 
 // ============================================================================
 // Utility Macros

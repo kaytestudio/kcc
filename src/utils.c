@@ -114,6 +114,7 @@ int pointer_size(void) { return word_size; }
 // Size in bytes of a number type, or 0 for any other type
 int data_type_size(DataType type) {
     switch (type) {
+        case TYPE_BOOL:
         case TYPE_CHAR:
         case TYPE_SIGNED_CHAR:
         case TYPE_UNSIGNED_CHAR:
@@ -128,6 +129,8 @@ int data_type_size(DataType type) {
         case TYPE_LONG:
         case TYPE_UNSIGNED_LONG:
             return word_size;
+        case TYPE_LONG_LONG:
+        case TYPE_UNSIGNED_LONG_LONG:
         case TYPE_DOUBLE:
             return 8;
         default:
@@ -142,6 +145,8 @@ const char* data_type_to_string(DataType type) {
             return "void";
         case TYPE_INT:
             return "int";
+        case TYPE_BOOL:
+            return "_Bool";
         case TYPE_FLOAT:
             return "float";
         case TYPE_CHAR:
@@ -160,6 +165,10 @@ const char* data_type_to_string(DataType type) {
             return "unsigned int";
         case TYPE_UNSIGNED_LONG:
             return "unsigned long";
+        case TYPE_LONG_LONG:
+            return "long long";
+        case TYPE_UNSIGNED_LONG_LONG:
+            return "unsigned long long";
         case TYPE_UNKNOWN:
         default:
             return "unknown";

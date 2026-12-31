@@ -155,3 +155,41 @@ _asm_gets_twelve:
  lds.l @r15+,pr
  rts
  nop
+
+! long long asm_wide(int a, long long b, long long c): b in r5 (high) and r6, c
+! in r7 and on the stack. Returns b - c + a.
+ .global _asm_wide
+_asm_wide:
+ mov.l @r15,r3
+ clrt
+ subc r3,r6
+ subc r7,r5
+ mov #0,r3
+ clrt
+ addc r4,r6
+ addc r3,r5
+ mov r5,r0
+ rts
+ mov r6,r1
+
+! int asm_calls_wide(long long (*f)(int a, long long b, int c, long long d)):
+! passes 1, 2 * 2^32 + 3, 4 and 5 * 2^32 + 6, and xors the halves of the result
+ .global _asm_calls_wide
+_asm_calls_wide:
+ sts.l pr,@-r15
+ mov r4,r0
+ mov #6,r1
+ mov.l r1,@-r15
+ mov #5,r1
+ mov.l r1,@-r15
+ mov #1,r4
+ mov #2,r5
+ mov #3,r6
+ jsr @r0
+ mov #4,r7
+ add #8,r15
+ shll8 r0
+ xor r1,r0
+ lds.l @r15+,pr
+ rts
+ nop

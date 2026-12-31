@@ -37,17 +37,16 @@ Preprocessor *preprocessor_create(void) {
     return pp;
 }
 
+static void release_macro(Macro *macro) {
+    free(macro->body);
+    for (int i = 0; i < macro->param_count; i++) free(macro->params[i]);
+}
+
 void preprocessor_destroy(Preprocessor *pp) {
     if (!pp) return;
 
-    // Free macro file_defined strings (if they exist in the struct)
-    // Note: Currently commented out due to missing field in header
-    // for (int i = 0; i < pp->macro_count; i++) {
-    //     if (pp->macros[i].file_defined) {
-    //         free(pp->macros[i].file_defined);
-    //     }
-    // }
-
+    while (pp->macro_count) release_macro(&pp->macros[--pp->macro_count]);
+    free(pp->macros);
     free(pp->output);
     free(pp->current_file);
     free(pp);
@@ -80,6 +79,9 @@ void preprocessor_add_predefined_macros(Preprocessor *pp) {
     for (int i = 0; i < pp->macro_count; i++) {
         pp->macros[i].is_predefined = true;
     }
+
+    // From <stddef.h> and others, which are skipped. A program can define it itself.
+    preprocessor_define_macro(pp, "NULL", "((void *)0)");
 }
 
 void preprocessor_set_target(Preprocessor *pp, KccTarget target) {
@@ -152,6 +154,31 @@ static char *clean_source(const char *source) {
 }
 
 // Preprocesses one file's text, appending to pp->output
+// Expands a line, together with the next ones if a macro's arguments go on
+// there. *end is the end of the last line, or NULL at the end of the file.
+static char *expand_call(Preprocessor *pp, char *line, char **end, int *lines) {
+    char *expanded = preprocessor_expand_macros(pp, line);
+    while (pp->call_is_open && *end) {
+        char *next = *end + 1;
+        while (isspace((unsigned char)*next)) next++;
+        // Only a "(" makes a call of a name at the end of a line
+        if (*next == '#' || !*next || (pp->call_is_name && *next != '(')) break;
+        char *next_end = strchr(next, '\n');
+        if (next_end) *next_end = '\0';
+        int skipped = 1;
+        for (char *c = *end + 1; c < next; c++) skipped += *c == '\n';
+        for (char *c = *end; c < next; c++) *c = ' ';
+        free(expanded);
+        expanded = preprocessor_expand_macros(pp, line);
+        *lines += skipped;
+        *end = next_end;
+    }
+    if (pp->call_is_open && !pp->call_is_name) {
+        preprocessor_error(pp, "The arguments of a macro have no end");
+    }
+    return expanded;
+}
+
 static void process_source(Preprocessor *pp, const char *source, const char *filename) {
     char *saved_file = pp->current_file;
     int saved_line = pp->current_line;
@@ -173,9 +200,14 @@ static void process_source(Preprocessor *pp, const char *source, const char *fil
         if (preprocessor_is_directive(line)) {
             preprocessor_process_directive(pp, line);
         } else if (!preprocessor_should_skip_line(pp)) {
-            char *expanded = preprocessor_expand_macros(pp, line);
+            int lines = 0;
+            char *expanded = expand_call(pp, line, &end, &lines);
             preprocessor_append_output(pp, expanded);
             free(expanded);
+            for (; lines; lines--) {
+                preprocessor_append_output(pp, "\n");
+                pp->current_line++;
+            }
         }
         preprocessor_append_output(pp, "\n");
         pp->current_line++;
@@ -212,87 +244,38 @@ char* preprocessor_process_string(Preprocessor* pp, const char* source, const ch
     return pp->has_errors ? NULL : strdup(pp->output);
 }
 
-bool preprocessor_define_macro(Preprocessor *pp, const char *name, const char *body) {
-    if (!pp || !name || !body) {
-        return false;
+static Macro *add_macro(Preprocessor *pp, const char *name, const char *body) {
+    if (strlen(name) >= sizeof(pp->macros->name)) {
+        preprocessor_error(pp, "Macro name too long: %.50s", name);
+        return NULL;
     }
-
-    // Check for empty name
-    if (strlen(name) == 0) {
-        return false;
-    }
-
     // A new definition replaces the old one
     preprocessor_undefine_macro(pp, name);
 
-    // Check if we have space for more macros
-    if (pp->macro_count >= MAX_MACROS) {
-        preprocessor_error(pp, "Too many macros defined");
-        return false;
+    if (pp->macro_count == pp->macro_capacity) {
+        pp->macro_capacity = pp->macro_capacity ? pp->macro_capacity * 2 : 64;
+        pp->macros = realloc(pp->macros, (size_t)pp->macro_capacity * sizeof(Macro));
+        if (!pp->macros) error_fatal("Memory allocation failed for preprocessor");
     }
-
-    // Get pointer to the macro structure in the array
-    void *macro_ptr = &pp->macros[pp->macro_count++];
-
-    // Access the macro struct directly - assuming standard macro structure
-    Macro *macro = (Macro *)macro_ptr;
-
-    // Use safe string copying with bounds checking
-    if (!safe_strcpy(macro->name, sizeof(macro->name), name)) {
-        pp->macro_count--; // Revert the increment
-        preprocessor_error(pp, "Macro name too long: %.50s", name);
-        return false;
-    }
-
-    // Check if body fits in fixed array
-    if (!safe_strcpy(macro->body, sizeof(macro->body), body)) {
-        pp->macro_count--; // Revert the increment
-        preprocessor_error(pp, "Macro body too long: %.50s", name);
-        return false;
-    }
-
-    macro->type = MACRO_OBJECT;
-    macro->param_count = 0;
-    macro->is_predefined = false;
+    Macro *macro = &pp->macros[pp->macro_count++];
+    memset(macro, 0, sizeof(*macro));
+    strcpy(macro->name, name);
+    macro->body = strdup(body);
     macro->line_defined = pp->current_line;
-    // Note: file_defined field removed due to missing field in header
+    return macro;
+}
 
-    return true;
+bool preprocessor_define_macro(Preprocessor *pp, const char *name, const char *body) {
+    return pp && name && *name && body && add_macro(pp, name, body);
 }
 
 bool preprocessor_define_function_macro(Preprocessor *pp, const char *name,
-                                      const char *params[], int param_count, const char *body) {
-    if (pp->macro_count >= MAX_MACROS) {
-        preprocessor_error(pp, "Too many macros defined");
-        return false;
-    }
-
-    if (param_count > MAX_MACRO_PARAMS) {
-        preprocessor_error(pp, "Too many macro parameters");
-        return false;
-    }
-
-    void *macro_ptr = &pp->macros[pp->macro_count++];
-
-    Macro *macro = (Macro *)macro_ptr;
-
-    strncpy(macro->name, name, sizeof(macro->name) - 1);
-    macro->name[sizeof(macro->name) - 1] = '\0';
-
-    strncpy(macro->body, body, sizeof(macro->body) - 1);
-    macro->body[sizeof(macro->body) - 1] = '\0';
-
+                                      const char *params[], int param_count, bool is_variadic, const char *body) {
+    Macro *macro = add_macro(pp, name, body);
+    if (!macro) return false;
     macro->type = MACRO_FUNCTION;
-    macro->param_count = param_count;
-    macro->is_predefined = false;
-    macro->line_defined = pp->current_line;
-    // Note: file_defined field removed due to missing field in header
-
-    for (int i = 0; i < param_count; i++) {
-        strncpy(macro->params[i].name, params[i], sizeof(macro->params[i].name) - 1);
-        macro->params[i].name[sizeof(macro->params[i].name) - 1] = '\0';
-    }
-
+    macro->is_variadic = is_variadic;
+    for (int i = 0; i < param_count; i++) macro->params[macro->param_count++] = strdup(params[i]);
     return true;
 }
 
@@ -302,6 +285,7 @@ bool preprocessor_undefine_macro(Preprocessor *pp, const char *name) {
             if (pp->macros[i].is_predefined) {
                 preprocessor_warning(pp, "Replacing predefined macro '%s'", name);
             }
+            release_macro(&pp->macros[i]);
             memmove(&pp->macros[i], &pp->macros[i + 1],
                     sizeof(Macro) * (size_t)(pp->macro_count - i - 1));
             pp->macro_count--;
@@ -341,82 +325,300 @@ static void text_append(Text *text, const char *data, size_t size) {
     text->data[text->size] = '\0';
 }
 
-// Expands macros in a line. A macro is not expanded inside its own expansion:
-// `busy` lists the ones being expanded.
-static void expand_into(Preprocessor *pp, Text *out, const char *in, const Macro **busy, int depth) {
+// ---- Macro expansion ----
+
+// Marks a name that was found inside its own macro's expansion, which stays as it is
+#define PAINTED '\001'
+
+// The macros that text comes from, which are not expanded in it
+typedef struct {
+    const Macro *macro;
+    size_t left;        // it ends where this many characters are left of the text
+} Active;
+
+typedef struct {
+    Active *items;
+    int count, capacity;
+} ActiveList;
+
+static void active_push(ActiveList *list, const Macro *macro, size_t left) {
+    if (list->count == list->capacity) {
+        list->capacity = list->capacity * 2 + 8;
+        list->items = realloc(list->items, (size_t)list->capacity * sizeof(Active));
+        if (!list->items) error_fatal("Memory allocation failed for preprocessor");
+    }
+    list->items[list->count++] = (Active){macro, left};
+}
+
+static bool is_name_char(char c) { return isalnum((unsigned char)c) || c == '_'; }
+
+// The end of the string, number, name or single character at `in`
+static const char *token_end(const char *in) {
+    if (*in == '"' || *in == '\'') {
+        char quote = *in++;
+        while (*in && *in != quote) {
+            if (*in == '\\' && in[1]) in++;
+            in++;
+        }
+        return *in ? in + 1 : in;
+    }
+    // In 1.e5f, neither e5f nor f is a name
+    bool is_number = isdigit((unsigned char)*in) || (*in == '.' && isdigit((unsigned char)in[1]));
+    if (!is_number && !is_name_char(*in)) return in + 1;
+    while (is_name_char(*in) || (is_number && *in == '.')) in++;
+    return in;
+}
+
+static bool is_name_start(const char *in) { return is_name_char(*in) && !isdigit((unsigned char)*in); }
+
+// Appends text that must not become one token with what is before it, as in "-" and "-1"
+static void append_apart(Text *out, const char *data, size_t size) {
+    static const char operators[] = "+-*/%&|^<>=!#.:";
+    char last = out->size ? out->data[out->size - 1] : ' ', first = size ? data[0] : ' ';
+    if (first == PAINTED && size > 1) first = data[1];
+    if ((is_name_char(last) && is_name_char(first)) || (strchr(operators, last) && strchr(operators, first))) {
+        text_append(out, " ", 1);
+    }
+    text_append(out, data, size);
+}
+
+static void trim_end(Text *text) {
+    while (text->size && isspace((unsigned char)text->data[text->size - 1])) text->data[--text->size] = '\0';
+}
+
+// Makes a string of an argument: spaces between tokens become one, and those in strings stay
+static void append_string(Text *out, const char *in) {
+    text_append(out, "\"", 1);
     while (*in) {
-        const char *start = in;
-        if (*in == '"' || *in == '\'') {
-            char quote = *in++;
-            while (*in && *in != quote) {
-                if (*in == '\\' && in[1]) in++;
-                in++;
+        if (isspace((unsigned char)*in)) {
+            while (isspace((unsigned char)*in)) in++;
+            if (*in) text_append(out, " ", 1);
+            continue;
+        }
+        const char *end = token_end(in);
+        bool quoted = *in == '"' || *in == '\'';
+        for (; in < end; in++) {
+            if (*in == PAINTED) continue;
+            if (quoted && (*in == '"' || *in == '\\')) text_append(out, "\\", 1);
+            text_append(out, in, 1);
+        }
+    }
+    text_append(out, "\"", 1);
+}
+
+// Splits what is between the parentheses of a macro's call into arguments.
+// Returns their number and the text after the call, or -1 if it doesn't end here.
+static int split_arguments(const Macro *macro, const char **text, char **args) {
+    const char *in = *text, *start = in;
+    int count = 0, depth = 0;
+    while (*in) {
+        bool splits = *in == ',' && !depth && !(macro->is_variadic && count >= macro->param_count - 1);
+        if (splits || (*in == ')' && !depth)) {
+            const char *end = in;
+            while (start < end && isspace((unsigned char)*start)) start++;
+            while (end > start && isspace((unsigned char)end[-1])) end--;
+            if (count < MAX_MACRO_PARAMS) args[count] = strndup(start, (size_t)(end - start));
+            count++;
+            start = in + 1;
+            if (!splits) {
+                *text = start;
+                return count;
             }
-            if (*in) in++;
-            text_append(out, start, (size_t)(in - start));
+        }
+        depth += (*in == '(') - (*in == ')');
+        in = token_end(in);
+    }
+    for (int i = 0; i < count && i < MAX_MACRO_PARAMS; i++) free(args[i]);
+    return -1;
+}
+
+static void expand_text(Preprocessor *pp, Text *out, const char *in, const ActiveList *outer);
+
+static int find_param(const Macro *macro, const char *name, size_t length) {
+    for (int i = 0; i < macro->param_count; i++) {
+        if (strlen(macro->params[i]) == length && strncmp(macro->params[i], name, length) == 0) return i;
+    }
+    return -1;
+}
+
+// Appends a macro's body with its arguments in place of the parameters
+static void substitute(Preprocessor *pp, Text *out, const Macro *macro, char **args, const ActiveList *active) {
+    const char *in = macro->body;
+    bool pastes = false, after_argument = false;        // the last token was ## or an expanded argument
+    while (*in) {
+        const char *next = in, *end = token_end(in);
+        if (in[0] == '#' && in[1] == '#') {
+            trim_end(out);
+            in += 2;
+            while (isspace((unsigned char)*in)) in++;
+            pastes = true;
             continue;
         }
-        bool is_number = isdigit((unsigned char)*in) || (*in == '.' && isdigit((unsigned char)in[1]));
-        if (!isalnum((unsigned char)*in) && *in != '_' && !is_number) {
-            text_append(out, in++, 1);
+        if (*in == '#' && macro->type == MACRO_FUNCTION) {
+            while (isspace((unsigned char)*++next)) ;
+            end = token_end(next);
+            int param = find_param(macro, next, (size_t)(end - next));
+            if (param < 0) preprocessor_error(pp, "'#' needs a parameter after it in macro '%s'", macro->name);
+            else append_string(out, args[param]);
+            in = param < 0 ? in + 1 : end;
+            pastes = false;
             continue;
         }
+        int param = find_param(macro, in, (size_t)(end - in));
+        while (isspace((unsigned char)*end)) end++;
+        bool before_paste = end[0] == '#' && end[1] == '#';
+        end = token_end(in);
+        if (param < 0) {
+            if (after_argument) append_apart(out, in, (size_t)(end - in));
+            else text_append(out, in, (size_t)(end - in));
+        } else if (pastes || before_paste) {
+            // In ", ##__VA_ARGS__" the comma goes away with the arguments
+            bool is_rest = macro->is_variadic && param == macro->param_count - 1;
+            bool after_comma = pastes && is_rest && out->size && out->data[out->size - 1] == ',';
+            if (after_comma && !*args[param]) out->data[--out->size] = '\0';
+            if (after_comma) expand_text(pp, out, args[param], active);
+            for (const char *c = after_comma ? "" : args[param]; *c; c++) {
+                if (*c != PAINTED) text_append(out, c, 1);
+            }
+        } else {
+            Text expanded = {0};
+            text_append(&expanded, "", 0);
+            expand_text(pp, &expanded, args[param], active);
+            append_apart(out, expanded.data, expanded.size);
+            free(expanded.data);
+            after_argument = true;
+            pastes = false;
+            in = end;
+            continue;
+        }
+        pastes = after_argument = false;
+        in = end;
+    }
+}
 
-        // In 1.e5f, neither e5f nor f is a name
-        bool is_name = !is_number;
-        while (isalnum((unsigned char)*in) || *in == '_' || (is_number && *in == '.')) in++;
-        size_t length = (size_t)(in - start);
+// Expands the macros in a text. A macro's expansion replaces its name in the
+// text and is then read again, together with what follows it.
+static void expand_text(Preprocessor *pp, Text *out, const char *in, const ActiveList *outer) {
+    char *text = strdup(in);
+    size_t left = strlen(text);
+    const char *at = text;
+    ActiveList active = {0};
+    // All of an argument is inside the macros that are being expanded around it
+    for (int i = 0; outer && i < outer->count; i++) active_push(&active, outer->items[i].macro, 0);
+    int always = active.count;
 
+    while (*at) {
+        while (active.count > always && active.items[active.count - 1].left >= left) active.count--;
+        const char *end = token_end(at);
         char name[256];
+        size_t length = (size_t)(end - at);
         Macro *macro = NULL;
-        if (is_name && length < sizeof(name)) {
-            memcpy(name, start, length);
+        if (*at == PAINTED) {
+            end = token_end(at + 1);
+        } else if (is_name_start(at) && length < sizeof(name)) {
+            memcpy(name, at, length);
             name[length] = '\0';
             if (strcmp(name, "__LINE__") == 0) {
                 char number[16];
                 snprintf(number, sizeof(number), "%d", pp->current_line);
                 text_append(out, number, strlen(number));
+                left -= length;
+                at = end;
                 continue;
             }
             macro = preprocessor_find_macro(pp, name);
-            for (int i = 0; macro && i < depth; i++) {
-                if (busy[i] == macro) macro = NULL;
-            }
         }
-        if (macro && macro->type == MACRO_FUNCTION) {
-            const char *next = in;
-            while (isspace((unsigned char)*next)) next++;
-            if (*next == '(') {
-                preprocessor_error(pp, "Macros with parameters are not supported ('%s')", name);
-            }
+        for (int i = 0; macro && i < active.count; i++) {
+            if (active.items[i].macro != macro) continue;
+            char mark = PAINTED;
+            text_append(out, &mark, 1);
             macro = NULL;
         }
-        if (macro && depth < MAX_MACRO_PARAMS) {
-            busy[depth] = macro;
-            expand_into(pp, out, macro->body, busy, depth + 1);
-        } else {
-            text_append(out, start, length);
+
+        char *args[MAX_MACRO_PARAMS] = {NULL};
+        int count = 0;
+        if (macro && macro->type == MACRO_FUNCTION) {
+            const char *next = end;
+            while (isspace((unsigned char)*next)) next++;
+            if (*next != '(') {
+                if (!*next && !outer) pp->call_is_open = pp->call_is_name = true;
+                macro = NULL;           // only a name
+            } else {
+                next++;
+                count = split_arguments(macro, &next, args);
+                if (count < 0) {
+                    if (outer) preprocessor_error(pp, "The arguments of macro '%s' have no end", name);
+                    else pp->call_is_open = true, pp->call_is_name = false;
+                    macro = NULL;
+                    count = 0;
+                } else {
+                    end = next;
+                    if (macro->is_variadic && count == macro->param_count - 1) args[count++] = strdup("");
+                    if (count != macro->param_count && !(count == 1 && !macro->param_count && !*args[0])) {
+                        preprocessor_error(pp, "Macro '%s' takes %d argument%s, not %d", name, macro->param_count,
+                                           macro->param_count == 1 ? "" : "s", count);
+                        for (int i = 0; i < count && i < MAX_MACRO_PARAMS; i++) free(args[i]);
+                        left -= (size_t)(end - at);
+                        at = end;
+                        continue;
+                    }
+                }
+            }
         }
+        if (!macro) {
+            text_append(out, at, (size_t)(end - at));
+            left -= (size_t)(end - at);
+            at = end;
+            continue;
+        }
+
+        size_t rest = strlen(end);
+        Text next = {0};
+        // The last character that was written keeps the two apart
+        if (out->size) text_append(&next, out->data + out->size - 1, 1);
+        size_t before = next.size;
+        Text body = {0};
+        text_append(&body, "", 0);
+        substitute(pp, &body, macro, args, &active);
+        append_apart(&next, body.data, body.size);
+        append_apart(&next, end, rest);
+        free(body.data);
+        for (int i = 0; i < count && i < MAX_MACRO_PARAMS; i++) free(args[i]);
+        memmove(next.data, next.data + before, next.size - before + 1);
+        free(text);
+        text = next.data;
+        at = text;
+        left = strlen(text);
+        active_push(&active, macro, rest);
     }
+    free(text);
+    free(active.items);
 }
 
 char *preprocessor_expand_macros(Preprocessor *pp, const char *line) {
-    const Macro *busy[MAX_MACRO_PARAMS];
     Text out = {0};
     text_append(&out, "", 0);
-    expand_into(pp, &out, line, busy, 0);
+    pp->call_is_open = false;
+    expand_text(pp, &out, line, NULL);
+    char *to = out.data;
+    for (const char *from = out.data; *from; from++) {
+        if (*from != PAINTED) *to++ = *from;
+    }
+    *to = '\0';
     return out.data;
 }
 
-// ---- #if expressions: || && == != < <= > >= ! defined() integers ----
+// ---- #if expressions ----
 
 typedef struct {
     Preprocessor *pp;
     const char *pos;
     bool failed;
+    int depth;      // of macros in macros
+    int skips;      // more than 0 where the value is not used
 } Condition;
 
-static long cond_or(Condition *c);
+static long cond_value(Condition *c);
 
 static bool cond_accept(Condition *c, const char *text) {
     while (isspace((unsigned char)*c->pos)) c->pos++;
@@ -440,9 +642,11 @@ static bool cond_name(Condition *c, char *name, size_t size) {
 static long cond_primary(Condition *c) {
     char name[256];
     if (cond_accept(c, "!")) return !cond_primary(c);
-    if (cond_accept(c, "-")) return -cond_primary(c);
+    if (cond_accept(c, "-")) return (long)(0 - (unsigned long)cond_primary(c));
+    if (cond_accept(c, "+")) return cond_primary(c);
+    if (cond_accept(c, "~")) return ~cond_primary(c);
     if (cond_accept(c, "(")) {
-        long value = cond_or(c);
+        long value = cond_value(c);
         if (!cond_accept(c, ")")) c->failed = true;
         return value;
     }
@@ -453,12 +657,23 @@ static long cond_primary(Condition *c) {
             if (paren && !cond_accept(c, ")")) c->failed = true;
             return !c->failed && preprocessor_is_macro_defined(c->pp, name);
         }
-        char *value = preprocessor_expand_macros(c->pp, name);
-        char *end;
-        long number = strtol(value, &end, 0);
-        while (*end && strchr("uUlL \t", *end)) end++;
+        Macro *macro = preprocessor_find_macro(c->pp, name);
         // A name that is not a macro counts as 0
-        if (*end && strcmp(value, name) != 0) c->failed = true;
+        if (!macro) return 0;
+        const char *start = c->pos - strlen(name);
+        if (macro->type == MACRO_FUNCTION && cond_accept(c, "(")) {
+            for (int depth = 1; depth && *c->pos; c->pos++) depth += (*c->pos == '(') - (*c->pos == ')');
+        }
+        char *call = strndup(start, (size_t)(c->pos - start));
+        char *value = preprocessor_expand_macros(c->pp, call);
+        long number = 0;
+        if (strcmp(value, call) != 0) {
+            Condition inner = {c->pp, value, c->depth > 50, c->depth + 1, c->skips};
+            if (!inner.failed) number = cond_value(&inner);
+            while (isspace((unsigned char)*inner.pos)) inner.pos++;
+            if (inner.failed || *inner.pos) c->failed = true;
+        }
+        free(call);
         free(value);
         return number;
     }
@@ -473,38 +688,73 @@ static long cond_primary(Condition *c) {
     return 0;
 }
 
-static long cond_compare(Condition *c) {
-    long left = cond_primary(c);
-    if (cond_accept(c, "==")) return left == cond_primary(c);
-    if (cond_accept(c, "!=")) return left != cond_primary(c);
-    if (cond_accept(c, "<=")) return left <= cond_primary(c);
-    if (cond_accept(c, ">=")) return left >= cond_primary(c);
-    if (cond_accept(c, "<")) return left < cond_primary(c);
-    if (cond_accept(c, ">")) return left > cond_primary(c);
-    return left;
+// The operators with two sides, longest first so that "<" is not found in "<<"
+static const struct { const char *text; int level; } cond_operators[] = {
+    {"||", 1}, {"&&", 2}, {"==", 6}, {"!=", 6}, {"<=", 7}, {">=", 7}, {"<<", 8}, {">>", 8}, {"|", 3}, {"^", 4},
+    {"&", 5}, {"<", 7}, {">", 7}, {"+", 9}, {"-", 9}, {"*", 10}, {"/", 10}, {"%", 10},
+};
+
+static long cond_apply(Condition *c, const char *op, long a, long b) {
+    unsigned long x = (unsigned long)a, y = (unsigned long)b;
+    switch (op[0]) {
+        case '=': return a == b;
+        case '!': return a != b;
+        case '+': return (long)(x + y);
+        case '-': return (long)(x - y);
+        case '*': return (long)(x * y);
+        case '^': return a ^ b;
+        case '|': return op[1] ? a || b : a | b;
+        case '&': return op[1] ? a && b : a & b;
+        case '<': return op[1] == '<' ? (long)(x << (y & 63)) : op[1] ? a <= b : a < b;
+        case '>': return op[1] == '>' ? a >> (y & 63) : op[1] ? a >= b : a > b;
+        default: break;
+    }
+    if (!b) {
+        // Only a division that counts is wrong, unlike in "defined(N) && 8 / N"
+        if (!c->skips) c->failed = true;
+        return 0;
+    }
+    if (b == -1) return op[0] == '/' ? (long)(0 - x) : 0;
+    return op[0] == '/' ? a / b : a % b;
 }
 
-static long cond_and(Condition *c) {
-    long value = cond_compare(c);
-    while (cond_accept(c, "&&")) {
-        long right = cond_compare(c);
-        value = value && right;
+static long cond_binary(Condition *c, int level) {
+    long value = cond_primary(c);
+    for (;;) {
+        const char *op = NULL;
+        int found = 0;
+        for (size_t i = 0; !op && i < sizeof(cond_operators) / sizeof(cond_operators[0]); i++) {
+            const char *before = c->pos;
+            if (!cond_accept(c, cond_operators[i].text)) continue;
+            op = cond_operators[i].text;
+            found = cond_operators[i].level;
+            if (found < level) c->pos = before;
+        }
+        if (!op || found < level) return value;
+        bool skips = (found == 1 && value) || (found == 2 && !value);
+        c->skips += skips;
+        long right = cond_binary(c, found + 1);
+        c->skips -= skips;
+        value = cond_apply(c, op, value, right);
     }
-    return value;
 }
 
-static long cond_or(Condition *c) {
-    long value = cond_and(c);
-    while (cond_accept(c, "||")) {
-        long right = cond_and(c);
-        value = value || right;
-    }
-    return value;
+static long cond_value(Condition *c) {
+    long value = cond_binary(c, 1);
+    if (!cond_accept(c, "?")) return value;
+    c->skips += !value;
+    long yes = cond_value(c);
+    c->skips -= !value;
+    if (!cond_accept(c, ":")) c->failed = true;
+    c->skips += !!value;
+    long no = cond_value(c);
+    c->skips -= !!value;
+    return value ? yes : no;
 }
 
 bool preprocessor_evaluate_condition(Preprocessor *pp, const char *condition) {
-    Condition c = {pp, condition, false};
-    long value = cond_or(&c);
+    Condition c = {pp, condition, false, 0, 0};
+    long value = cond_value(&c);
     while (isspace((unsigned char)*c.pos)) c.pos++;
     if (c.failed || *c.pos) {
         preprocessor_error(pp, "Unsupported #if expression: %s", condition);
@@ -593,11 +843,34 @@ bool preprocessor_handle_define(Preprocessor *pp, const char *directive) {
     }
 
     if (*end == '(') {
-        // Recorded so that using it is reported; see expand_into()
-        *end = '\0';
-        const char *params[1] = {NULL};
-        preprocessor_undefine_macro(pp, name);
-        bool result = preprocessor_define_function_macro(pp, name, params, 0, "");
+        *end++ = '\0';
+        const char *params[MAX_MACRO_PARAMS];
+        int count = 0;
+        bool is_variadic = false, valid = true;
+        while (isspace((unsigned char)*end)) end++;
+        if (*end == ')') end++;
+        else for (bool more = true; more && valid;) {
+            while (isspace((unsigned char)*end)) end++;
+            char *param = end;
+            if (strncmp(end, "...", 3) == 0) {
+                is_variadic = true;
+                param = "__VA_ARGS__";
+                end += 3;
+            } else {
+                while (is_name_char(*end)) end++;
+            }
+            valid = count < MAX_MACRO_PARAMS && !isdigit((unsigned char)*param) && (is_variadic || end > param);
+            char *param_end = end;
+            while (isspace((unsigned char)*end)) end++;
+            valid = valid && (*end == ')' || (*end == ',' && !is_variadic));
+            more = *end == ',';
+            if (*end) end++;
+            if (!is_variadic) *param_end = '\0';
+            if (valid) params[count++] = param;
+        }
+        bool result = valid && preprocessor_define_function_macro(pp, name, params, count, is_variadic,
+                                                                  preprocessor_trim_whitespace(end));
+        if (!valid) preprocessor_error(pp, "The parameters of macro '%s' are not valid", name);
         free(args);
         return result;
     }

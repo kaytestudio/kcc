@@ -17,6 +17,7 @@ static const struct {
     {"if", TOKEN_IF},
     {"else", TOKEN_ELSE},
     {"while", TOKEN_WHILE},
+    {"_Bool", TOKEN_BOOL_KW},
     {"for", TOKEN_FOR},
     {"return", TOKEN_RETURN},
     {"break", TOKEN_BREAK},

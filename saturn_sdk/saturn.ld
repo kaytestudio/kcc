@@ -1,22 +1,24 @@
-! ===========================================================================
-! saturn_sdk/saturn.ld - Linker Script for Sega Saturn
-! ===========================================================================
-
-/*
- * Sega Saturn Memory Layout:
+/* ===========================================================================
+ * saturn_sdk/saturn.ld - Linker Script for Sega Saturn
+ * ===========================================================================
  *
- * 0x00000000 - 0x000FFFFF  : Boot ROM (1MB)
+ * Sega Saturn Memory Layout (0x20000000 more is the same without the cache):
+ *
+ * 0x00000000 - 0x0007FFFF  : Boot ROM (512KB)
+ * 0x00100000 - 0x0010007F  : SMPC Registers
+ * 0x00180000 - 0x0018FFFF  : Backup RAM (32KB, in every second byte)
  * 0x00200000 - 0x002FFFFF  : Work RAM Low (1MB)
- * 0x05A00000 - 0x05AFFFFF  : CD-ROM (?)
+ * 0x05800000 - 0x058FFFFF  : CD-ROM Block
+ * 0x05A00000 - 0x05A7FFFF  : Sound RAM (512KB)
+ * 0x05B00000 - 0x05B00EFF  : SCSP Registers (Sound)
  * 0x05C00000 - 0x05C7FFFF  : VDP1 VRAM (512KB)
- * 0x05C80000 - 0x05CFFFFF  : VDP1 Frame Buffer (512KB)
- * 0x05E00000 - 0x05EFFFFF  : VDP2 VRAM (512KB)
- * 0x05F00000 - 0x05F7FFFF  : VDP2 CRAM (4KB)
+ * 0x05C80000 - 0x05CBFFFF  : VDP1 Frame Buffer (256KB)
+ * 0x05D00000 - 0x05D00017  : VDP1 Registers
+ * 0x05E00000 - 0x05E7FFFF  : VDP2 VRAM (512KB)
+ * 0x05F00000 - 0x05F00FFF  : VDP2 CRAM (4KB)
+ * 0x05F80000 - 0x05F8011F  : VDP2 Registers
+ * 0x05FE0000 - 0x05FE00CF  : SCU Registers
  * 0x06000000 - 0x060FFFFF  : Work RAM High (1MB)
- * 0x25800000 - 0x258FFFFF  : SCSP (Sound)
- * 0x25C00000 - 0x25CFFFFF  : VDP1 Registers
- * 0x25F00000 - 0x25F7FFFF  : VDP2 Registers
- * 0x25FE0000 - 0x25FEFFFF  : SCU Registers
  */
 
 OUTPUT_FORMAT("elf32-sh")
@@ -25,73 +27,61 @@ ENTRY(_start)
 
 MEMORY
 {
-    /* Boot area - actual ROM or loaded from CD */
-    BOOT (rx)   : ORIGIN = 0x00200000, LENGTH = 0x00100000  /* Work RAM Low */
+    /* The boot ROM loads the program from the CD to 0x06004000. What is before
+       belongs to it, with the table of interrupts at 0x06000000. */
+    HWRAM (rwx) : ORIGIN = 0x06004000, LENGTH = 0x000FC000
 
-    /* High work RAM for stack and heap */
-    HWRAM (rwx) : ORIGIN = 0x06000000, LENGTH = 0x00100000  /* Work RAM High */
+    /* Slower, and out of reach for the SCU's DMA */
+    LWRAM (rw)  : ORIGIN = 0x00200000, LENGTH = 0x00100000
 }
 
 /* Stack size configuration */
-_stack_size = 0x10000;  /* 64KB stack */
-_heap_size  = 0x40000;  /* 256KB heap */
+_stack_size = 0x10000;       /* 64KB stack */
+_slave_stack_size = 0x4000;  /* 16KB stack of the second CPU */
 
 SECTIONS
 {
-    /* Interrupt vectors must be at the start */
-    .vectors : ALIGN(4) {
-        KEEP(*(.vectors))
-        . = ALIGN(4);
-    } > BOOT
-
-    /* Code section */
+    /* Code section, with the startup code first */
     .text : ALIGN(4) {
+        __text_start = .;
+        KEEP(*(.text.start))
         *(.text)
         *(.text.*)
-        *(.gnu.linkonce.t.*)
+        . = ALIGN(4);
+        __text_end = .;
+        _etext = .;
+    } > HWRAM
 
-        /* Read-only data */
+    /* Read-only data */
+    .rodata : ALIGN(4) {
         *(.rodata)
         *(.rodata.*)
-        *(.gnu.linkonce.r.*)
-
         . = ALIGN(4);
-        _etext = .;
-    } > BOOT
+    } > HWRAM
 
-    /* Constructor and destructor tables */
+    /* Constructors, which the startup code calls */
     .init_array : ALIGN(4) {
         __init_array_start = .;
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
         KEEP(*(.init_array))
         KEEP(*(.ctors))
         __init_array_end = .;
-    } > BOOT
-
-    .fini_array : ALIGN(4) {
-        __fini_array_start = .;
-        KEEP(*(.fini_array))
-        KEEP(*(.dtors))
-        __fini_array_end = .;
-    } > BOOT
+    } > HWRAM
 
     /* Initialized data section */
     .data : ALIGN(4) {
+        __data_start = .;
         _data_start = .;
         *(.data)
         *(.data.*)
-        *(.gnu.linkonce.d.*)
-        . = ALIGN(4);
-        _edata = .;
-    } > BOOT
-
-    /* Small data section */
-    .sdata : ALIGN(4) {
         *(.sdata)
         *(.sdata.*)
         . = ALIGN(4);
-    } > BOOT
+        __data_end = .;
+        _edata = .;
+    } > HWRAM
 
-    /* Uninitialized data section */
+    /* Uninitialized data section, which is not part of the program's file */
     .bss (NOLOAD) : ALIGN(4) {
         __bss_start = .;
         *(.bss)
@@ -103,30 +93,6 @@ SECTIONS
         __bss_end = .;
     } > HWRAM
 
-    /* Heap section */
-    .heap (NOLOAD) : ALIGN(4) {
-        __heap_start = .;
-        . = . + _heap_size;
-        __heap_end = .;
-    } > HWRAM
-
-    /* Stack section (grows downward) */
-    .stack (NOLOAD) : ALIGN(8) {
-        __stack_bottom = .;
-        . = . + _stack_size;
-        __stack_top = .;
-        _stack_top = .;
-    } > HWRAM
-
-    /* Debug sections */
-    .debug_info     0 : { *(.debug_info) }
-    .debug_abbrev   0 : { *(.debug_abbrev) }
-    .debug_line     0 : { *(.debug_line) }
-    .debug_frame    0 : { *(.debug_frame) }
-    .debug_str      0 : { *(.debug_str) }
-    .debug_loc      0 : { *(.debug_loc) }
-    .debug_ranges   0 : { *(.debug_ranges) }
-
     /* Discard these sections */
     /DISCARD/ : {
         *(.note.*)
@@ -135,12 +101,13 @@ SECTIONS
     }
 }
 
-/* Provide symbols for runtime use */
-PROVIDE(__executable_start = ORIGIN(BOOT));
-PROVIDE(__text_start = ADDR(.text));
-PROVIDE(__text_end = ADDR(.text) + SIZEOF(.text));
-PROVIDE(__data_start = ADDR(.data));
-PROVIDE(__data_end = ADDR(.data) + SIZEOF(.data));
-PROVIDE(__bss_size = SIZEOF(.bss));
-PROVIDE(__heap_size = _heap_size);
-PROVIDE(__stack_size = _stack_size);
+/* The stacks grow down from the end of the memory */
+_stack_top = ORIGIN(HWRAM) + LENGTH(HWRAM);
+_slave_stack_top = _stack_top - _stack_size;
+__stack_bottom = _slave_stack_top - _slave_stack_size;
+ASSERT(__bss_end <= __stack_bottom, "The program is too large: no memory is left for the stacks")
+
+/* Memory that a program can use as it wants. C puts one underscore before its
+   names: this is "extern char _heap_start[];" there */
+__heap_start = ORIGIN(LWRAM);
+__heap_end = ORIGIN(LWRAM) + LENGTH(LWRAM);
