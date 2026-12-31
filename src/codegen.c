@@ -225,6 +225,7 @@ void arc_analyze_assignment(ASTNode* node, ARCContext* context) {
 }
 
 CodeGenerator *codegen_create(const char *output_filename, KccTarget target) {
+    data_model_set(target);
     CodeGenerator *codegen = malloc(sizeof(CodeGenerator));
     if (!codegen) {
         return NULL;

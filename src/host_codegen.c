@@ -1,6 +1,6 @@
 /**
  * @file host_codegen.c
- * @brief Native code generation for arm64 and x86-64, on macOS and Linux.
+ * @brief Native code generation for arm64 and x86-64, on macOS and Linux, and for the SH-2.
  *
  * The target is chosen at run time (codegen->target), so one kcc binary can
  * generate code for either CPU whichever one it runs on.
@@ -9,6 +9,10 @@
  * with zeros if its type is unsigned, otherwise with copies of the sign. Temporaries go on the stack in 16-byte slots, which keeps the stack
  * aligned for calls at all times. Locals live below the frame pointer.
  * An expression whose value is a struct or union leaves its address instead.
+ *
+ * The SH-2 is a 32-bit CPU, so there the same is done with r0 and 4-byte slots;
+ * sh2_target.c has its instructions. It has no floating point, 64-bit integers
+ * or division yet.
  *
  * On arm64, arm_tidy.c then shortens each function; lines starting with \001
  * tell it what the instructions alone don't.
@@ -20,6 +24,7 @@
 #include "kcc.h"
 #include "arm_tidy.h"
 #include "builtins.h"
+#include "sh2_target.h"
 
 #include <stdint.h>
 
@@ -58,6 +63,9 @@ typedef struct SwitchState {
     int default_label;      // -1 when there is none
     CType type;             // of the value being tested
 } SwitchState;
+
+/** What an SH-2 function keeps between its frame pointer and its arguments: pr and the old r14. */
+#define SH2_FRAME_LINKS 8
 
 typedef struct HostState {
     Variable *locals;
@@ -102,6 +110,7 @@ static void gen_global(CodeGenerator *cg, ASTNode *node, Variable *var);
 static void emit_section(CodeGenerator *cg, ASTNode *node, const char *section, bool is_code);
 
 #define IS_ARM(cg) ((cg)->target.arch == KCC_ARCH_ARM64)
+#define IS_SH2(cg) ((cg)->target.arch == KCC_ARCH_SH2)
 #define IS_MACOS(cg) ((cg)->target.platform == KCC_PLATFORM_MACOS)
 
 // ---------------------------------------------------------------------------
@@ -125,10 +134,12 @@ static void fail(ASTNode *node, const char *format, ...) {
     error_report(ERROR_SEMANTIC, node ? node->line : 0, node ? node->column : 0, "%s", message);
 }
 
+static const char *cpu_name(CodeGenerator *cg) { return IS_ARM(cg) ? "arm64" : IS_SH2(cg) ? "sh2" : "x86_64"; }
+
 /** Emits one instruction line, picking the text for the current CPU. */
 #define EMIT(cg, arm, x86) codegen_emit(cg, "%s", IS_ARM(cg) ? "    " arm : "    " x86)
 
-static const char *sym_prefix(CodeGenerator *cg) { return IS_MACOS(cg) ? "_" : ""; }
+static const char *sym_prefix(CodeGenerator *cg) { return IS_MACOS(cg) || IS_SH2(cg) ? "_" : ""; }
 static const char *label_prefix(CodeGenerator *cg) { return IS_MACOS(cg) ? "L" : ".L"; }
 
 static int new_label(CodeGenerator *cg) { return cg->label_counter++; }
@@ -138,6 +149,10 @@ static void emit_label(CodeGenerator *cg, int label) {
 }
 
 static void emit_jump(CodeGenerator *cg, int label) {
+    if (IS_SH2(cg)) {
+        codegen_emit(cg, "\001jump %d", label);
+        return;
+    }
     codegen_emit(cg, "    %s %s%d", IS_ARM(cg) ? "b" : "jmp", label_prefix(cg), label);
 }
 
@@ -148,6 +163,9 @@ static void emit_jump_if_zero(CodeGenerator *cg, int label) {
         codegen_emit(cg, "    cbnz x0, %s%d", label_prefix(cg), over);
         emit_jump(cg, label);
         emit_label(cg, over);
+    } else if (IS_SH2(cg)) {
+        codegen_emit(cg, "    tst r0,r0");
+        codegen_emit(cg, "\001if 1 %d", label);
     } else {
         codegen_emit(cg, "    testq %%rax, %%rax");
         codegen_emit(cg, "    je %s%d", label_prefix(cg), label);
@@ -213,6 +231,7 @@ static bool is_floating(CType type) {
 }
 
 static bool is_supported(CType type) {
+    if (pointer_size() < 8 && !type.ptr && (type.base == TYPE_FLOAT || type.base == TYPE_DOUBLE)) return false;
     return type.base == TYPE_VOID || type.record || data_type_size(type.base) > 0;
 }
 
@@ -248,14 +267,18 @@ static DataType common_type(DataType a, DataType b) {
     if (a == TYPE_DOUBLE || b == TYPE_DOUBLE) return TYPE_DOUBLE;
     if (a == TYPE_FLOAT || b == TYPE_FLOAT) return TYPE_FLOAT;
     if (a == TYPE_UNSIGNED_LONG || b == TYPE_UNSIGNED_LONG) return TYPE_UNSIGNED_LONG;
-    if (a == TYPE_LONG || b == TYPE_LONG) return TYPE_LONG;
+    if (a == TYPE_LONG || b == TYPE_LONG) {
+        // A long that is no larger than an int can't hold every unsigned one
+        bool other = a == TYPE_UNSIGNED_INT || b == TYPE_UNSIGNED_INT;
+        return other && data_type_size(TYPE_LONG) == 4 ? TYPE_UNSIGNED_LONG : TYPE_LONG;
+    }
     if (a == TYPE_UNSIGNED_INT || b == TYPE_UNSIGNED_INT) return TYPE_UNSIGNED_INT;
     return TYPE_INT;
 }
 
 /** Size of one value (one element, for an array). */
 static int scalar_size(CType type) {
-    if (type.ptr > 0) return 8;
+    if (type.ptr > 0) return pointer_size();
     if (type.base == TYPE_VOID) return 1;   // GNU-style void* arithmetic
     if (type.record) return (int)type.record->size;
     int size = data_type_size(type.base);
@@ -264,7 +287,8 @@ static int scalar_size(CType type) {
 
 static int type_align(CType type) {
     if (type.ptr == 0 && type.record) return type.record->align;
-    return scalar_size(type);
+    int size = scalar_size(type);
+    return size > pointer_size() ? pointer_size() : size;
 }
 
 static long object_size(CType type) {
@@ -328,8 +352,13 @@ static Variable *add_local(CodeGenerator *cg, const char *name, CType type, int 
     if (align < type_align(type)) align = type_align(type);
     if (type.array || is_record(type)) {
         // Lets a whole object be cleared and passed in registers 8 bytes at a time
-        if (align < 8) align = 8;
-        size = (size + 7) & ~7L;
+        int word = pointer_size();
+        if (align < word) align = word;
+        size = (size + word - 1) / word * word;
+    }
+    if (IS_SH2(cg)) {       // whose stack is only aligned to 4
+        if (type_align(type) > 4) error_report(ERROR_SEMANTIC, 0, 0, "Local variable '%s' cannot be aligned to more than 4 bytes", name);
+        if (align > 4) align = 4;
     }
     if (align > 16) {
         error_report(ERROR_SEMANTIC, 0, 0, "Local variable '%s' cannot be aligned to more than 16 bytes", name);
@@ -373,12 +402,15 @@ static void arm_load_const(CodeGenerator *cg, int reg, long value) {
 
 static void emit_const(CodeGenerator *cg, long value) {
     if (IS_ARM(cg)) arm_load_const(cg, 0, value);
+    else if (IS_SH2(cg)) sh2_const(cg, 0, value);
     else codegen_emit(cg, "    movabsq $%ld, %%rax", value);
 }
 
 static void push(CodeGenerator *cg) {
     if (IS_ARM(cg)) {
         codegen_emit(cg, "    str x0, [sp, #-16]!");
+    } else if (IS_SH2(cg)) {
+        codegen_emit(cg, "    mov.l r0,@-r15");
     } else {
         codegen_emit(cg, "    subq $16, %%rsp");
         codegen_emit(cg, "    movq %%rax, (%%rsp)");
@@ -389,15 +421,19 @@ static void push(CodeGenerator *cg) {
 static void pop_second(CodeGenerator *cg) {
     if (IS_ARM(cg)) {
         codegen_emit(cg, "    ldr x1, [sp], #16");
+    } else if (IS_SH2(cg)) {
+        codegen_emit(cg, "    mov.l @r15+,r1");
     } else {
         codegen_emit(cg, "    movq (%%rsp), %%rcx");
         codegen_emit(cg, "    addq $16, %%rsp");
     }
 }
 
-/** Puts a local's address into arm64 register x<arm> or an x86-64 register. */
+/** Puts a local's address into arm64 register x<arm> or an x86-64 register. On the SH-2 it is r0, r1 or else r3. */
 static void emit_local_address_in(CodeGenerator *cg, int offset, int arm, const char *x86) {
-    if (!IS_ARM(cg)) {
+    if (IS_SH2(cg)) {
+        sh2_frame_address(cg, arm > 1 ? 3 : arm, offset);
+    } else if (!IS_ARM(cg)) {
         codegen_emit(cg, "    leaq -%d(%%rbp), %s", offset, x86);
     } else if (offset <= 4095) {
         codegen_emit(cg, "    sub x%d, x29, #%d", arm, offset);
@@ -423,9 +459,13 @@ static void emit_stack_address(CodeGenerator *cg, int offset, int arm, const cha
     }
 }
 
-/** Moves the stack pointer down by a multiple of 16, or up if negative. Uses x9. */
+/** Moves the stack pointer down by whole slots, or up if negative. Uses x9. */
 static void emit_reserve_stack(CodeGenerator *cg, int size) {
     if (!size) return;
+    if (IS_SH2(cg)) {
+        sh2_reserve_stack(cg, size);
+        return;
+    }
     const char *op = IS_ARM(cg) ? (size > 0 ? "sub" : "add") : (size > 0 ? "subq" : "addq");
     if (size < 0) size = -size;
     if (!IS_ARM(cg)) {
@@ -441,7 +481,9 @@ static void emit_reserve_stack(CodeGenerator *cg, int size) {
 /** Adds a constant to the address in x0 / rax. */
 static void emit_add_offset(CodeGenerator *cg, long offset) {
     if (!offset) return;
-    if (!IS_ARM(cg)) {
+    if (IS_SH2(cg)) {
+        sh2_add(cg, 0, offset);
+    } else if (!IS_ARM(cg)) {
         codegen_emit(cg, "    addq $%ld, %%rax", offset);
     } else if (offset <= 4095) {
         codegen_emit(cg, "    add x0, x0, #%ld", offset);
@@ -458,7 +500,12 @@ static void emit_add_offset(CodeGenerator *cg, long offset) {
  * Uses x9 to x12, or rdx, rsi, rdi and r8.
  */
 static void emit_copy(CodeGenerator *cg, CType type) {
-    int size = scalar_size(type), piece = type.unaligned ? 1 : type_align(type) > 8 ? 8 : type_align(type);
+    int size = scalar_size(type), word = pointer_size();
+    int piece = type.unaligned ? 1 : type_align(type) > word ? word : type_align(type);
+    if (IS_SH2(cg)) {
+        sh2_copy(cg, size, piece);
+        return;
+    }
     int count = size / piece;
     const char *arm_op = piece == 1 ? "b" : piece == 2 ? "h" : "", *arm_reg = piece == 8 ? "x9" : "w9";
     const char *x86_op = piece == 1 ? "movb" : piece == 2 ? "movw" : piece == 4 ? "movl" : "movq";
@@ -500,8 +547,13 @@ static void emit_copy(CodeGenerator *cg, CType type) {
     EMIT(cg, "mov x0, x1", "movq %rcx, %rax");
 }
 
-/** Clears a local array or struct; these are aligned to 8 bytes and padded to match. */
+/** Clears a local array or struct; these are aligned to 8 bytes (4 on the SH-2) and padded to match. */
 static void emit_clear_local(CodeGenerator *cg, int offset, long size) {
+    if (IS_SH2(cg)) {
+        emit_local_address(cg, offset);
+        sh2_clear(cg, (size + 3) / 4);
+        return;
+    }
     long count = (size + 7) / 8;
     if (count <= 8) {
         emit_local_address(cg, offset);
@@ -530,6 +582,10 @@ static void emit_clear_local(CodeGenerator *cg, int offset, long size) {
 
 /** Puts the address of a symbol defined in this file into x0 / rax. */
 static void emit_symbol_address(CodeGenerator *cg, const char *prefix, const char *name) {
+    if (IS_SH2(cg)) {
+        sh2_symbol(cg, 0, prefix, name);
+        return;
+    }
     if (!IS_ARM(cg)) {
         codegen_emit(cg, "    leaq %s%s(%%rip), %%rax", prefix, name);
     } else if (IS_MACOS(cg)) {
@@ -544,6 +600,10 @@ static void emit_symbol_address(CodeGenerator *cg, const char *prefix, const cha
 /** Replaces the address in x0 / rax with the value stored there. */
 static void emit_load(CodeGenerator *cg, CType type) {
     bool zero = is_unsigned(cg, type);
+    if (IS_SH2(cg)) {
+        sh2_load(cg, scalar_size(type), zero, type.unaligned);
+        return;
+    }
     if (type.unaligned && IS_ARM(cg) && scalar_size(type) > 1) {
         // arm64 can be set to refuse unaligned access, so go byte by byte
         int size = scalar_size(type);
@@ -575,6 +635,10 @@ static void emit_load(CodeGenerator *cg, CType type) {
 
 /** Stores x0 / rax at the address in x1 / rcx. */
 static void emit_store(CodeGenerator *cg, CType type) {
+    if (IS_SH2(cg)) {
+        sh2_store(cg, scalar_size(type), type.unaligned);
+        return;
+    }
     if (type.unaligned && IS_ARM(cg) && scalar_size(type) > 1) {
         codegen_emit(cg, "    strb w0, [x1]");
         for (int i = 1; i < scalar_size(type); i++) {
@@ -595,6 +659,10 @@ static void emit_store(CodeGenerator *cg, CType type) {
 static void emit_narrow(CodeGenerator *cg, CType type) {
     if (is_void(type) || is_record(type)) return;
     bool zero = is_unsigned(cg, type);
+    if (IS_SH2(cg)) {
+        sh2_narrow(cg, scalar_size(type), zero);
+        return;
+    }
     switch (scalar_size(type)) {
         case 1:
             if (zero) EMIT(cg, "uxtb w0, w0", "movzbl %al, %eax");
@@ -666,6 +734,7 @@ static void emit_to_vector(CodeGenerator *cg, bool second, CType from, DataType 
 
 /** Converts the number in x0 / rax from one type to another. Uses x86-64's rdx. */
 static void emit_convert(CodeGenerator *cg, CType from, CType to) {
+    if (IS_SH2(cg) && (is_floating(to) || is_floating(from))) return;       // already reported
     if (is_floating(to)) {
         if (is_floating(from) && from.base == to.base) return;
         if (is_pointer(from) || is_record(from) || is_void(from)) return;       // already reported
@@ -718,6 +787,10 @@ static void emit_floating_const(CodeGenerator *cg, double value, DataType type) 
 
 /** Multiplies x0 / rax by an element size. Uses x9. */
 static void emit_scale(CodeGenerator *cg, int size) {
+    if (IS_SH2(cg)) {
+        sh2_multiply(cg, 0, size);
+        return;
+    }
     int shift = size_shift(size);
     if (shift == 0) return;
     if (shift > 0) {
@@ -798,7 +871,7 @@ static void emit_address_of(CodeGenerator *cg, const char *name, bool is_here, b
     // One from another file can be in a shared library, or missing if it is weak.
     // Then only the linker's table of addresses reaches it.
     bool bare = cg->target.platform == KCC_PLATFORM_NONE;
-    if (is_here || (bare && !is_weak)) {
+    if (is_here || (bare && !is_weak) || IS_SH2(cg)) {
         emit_symbol_address(cg, prefix, name);
     } else if (!IS_ARM(cg)) {
         codegen_emit(cg, "    movq %s%s@GOTPCREL(%%rip), %%rax", prefix, name);
@@ -868,7 +941,8 @@ static CType gen_address(CodeGenerator *cg, ASTNode *node) {
             if (is_pointer(index) || is_floating(index)) fail(node, "An array index must be an integer");
             emit_scale(cg, step_size(node, base));
             pop_second(cg);
-            EMIT(cg, "add x0, x1, x0", "addq %rcx, %rax");
+            if (IS_SH2(cg)) sh2_operator(cg, TOKEN_PLUS, true);
+            else EMIT(cg, "add x0, x1, x0", "addq %rcx, %rax");
             base = pointed_type(base);
             if (is_void(base)) fail(node, "Cannot index a void pointer");
             return base;
@@ -965,6 +1039,7 @@ static CType gen_floating_operator(CodeGenerator *cg, ASTNode *node, TokenType o
         fail(node, "Operator %s cannot be used with a pointer and a floating-point number", token_type_to_string(op));
         return int_type;
     }
+    if (IS_SH2(cg)) return int_type;        // already reported
     CType result = make_type(common_type(left.base, right.base), 0);
     bool wide = result.base == TYPE_DOUBLE;
     const char *name = NULL, *arm_cond = NULL, *x86_cond = NULL;
@@ -1025,7 +1100,7 @@ static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType 
     if (!left_ptr && !right_ptr) {
         // The result of a shift has the type of its left operand.
         result.base = is_shift ? promote(left.base) : common_type(left.base, right.base);
-        if (result.base == TYPE_UNSIGNED_INT && !is_shift) {
+        if (result.base == TYPE_UNSIGNED_INT && !is_shift && !IS_SH2(cg)) {
             // A negative int becomes a large unsigned one.
             if (!is_unsigned(cg, left)) EMIT(cg, "mov w1, w1", "movl %ecx, %ecx");
             if (!is_unsigned(cg, right)) emit_narrow(cg, result);
@@ -1045,7 +1120,9 @@ static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType 
         default: break;
     }
     if (arm_cond) {
-        if (IS_ARM(cg)) {
+        if (IS_SH2(cg)) {
+            sh2_operator(cg, op, compare_unsigned);
+        } else if (IS_ARM(cg)) {
             codegen_emit(cg, "    cmp x1, x0");
             codegen_emit(cg, "    cset x0, %s", arm_cond);
         } else {
@@ -1060,6 +1137,11 @@ static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType 
         if (op == TOKEN_MINUS && left_ptr && right_ptr) {
             int size = step_size(node, left);
             if (size != pointee_size(right)) fail(node, "Subtracting pointers to different types");
+            if (IS_SH2(cg)) {
+                sh2_operator(cg, op, true);
+                sh2_divide_exactly(cg, size);
+                return make_type(TYPE_LONG, 0);
+            }
             EMIT(cg, "sub x0, x1, x0", "subq %rax, %rcx");
             if (!IS_ARM(cg)) codegen_emit(cg, "    movq %%rcx, %%rax");
             if (size_shift(size) > 0) {
@@ -1077,7 +1159,9 @@ static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType 
         }
         if ((op == TOKEN_PLUS || op == TOKEN_MINUS) && left_ptr && !right_ptr) {
             emit_scale(cg, step_size(node, left));
-            if (op == TOKEN_PLUS) {
+            if (IS_SH2(cg)) {
+                sh2_operator(cg, op, true);
+            } else if (op == TOKEN_PLUS) {
                 EMIT(cg, "add x0, x1, x0", "addq %rcx, %rax");
             } else {
                 EMIT(cg, "sub x0, x1, x0", "subq %rax, %rcx");
@@ -1087,7 +1171,10 @@ static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType 
         }
         if (op == TOKEN_PLUS && right_ptr && !left_ptr) {
             int size = step_size(node, right);
-            if (IS_ARM(cg)) {
+            if (IS_SH2(cg)) {
+                sh2_multiply(cg, 1, size);
+                sh2_operator(cg, op, true);
+            } else if (IS_ARM(cg)) {
                 arm_load_const(cg, 9, size);
                 codegen_emit(cg, "    madd x0, x1, x9, x0");
             } else {
@@ -1098,6 +1185,15 @@ static CType gen_operator(CodeGenerator *cg, ASTNode *node, TokenType op, CType 
         }
         fail(node, "Operator %s cannot be used with a pointer", token_type_to_string(op));
         return int_type;
+    }
+
+    if (IS_SH2(cg)) {
+        if (op == TOKEN_DIVIDE || op == TOKEN_MODULO) {
+            fail(node, "Division is not supported when generating sh2 code yet, except between constants");
+        } else if (!sh2_operator(cg, op, is_unsigned(cg, result))) {
+            fail(node, "Unsupported operator %s", token_type_to_string(op));
+        }
+        return result;
     }
 
     // Both operands are extended to 64 bits, so 64-bit arithmetic followed by
@@ -1163,7 +1259,10 @@ static CType gen_logical(CodeGenerator *cg, ASTNode *node) {
         gen_condition(cg, i == 0 ? node->data.binary_expr.left : node->data.binary_expr.right);
         if (!is_and) {
             // For ||, stop on a non-zero operand: invert, then test for zero.
-            if (IS_ARM(cg)) {
+            if (IS_SH2(cg)) {
+                codegen_emit(cg, "    tst r0,r0");
+                codegen_emit(cg, "    movt r0");
+            } else if (IS_ARM(cg)) {
                 codegen_emit(cg, "    cmp x0, #0");
                 codegen_emit(cg, "    cset x0, eq");
             } else {
@@ -1200,6 +1299,20 @@ static void check_assignable(ASTNode *node, CType to, CType from, ASTNode *value
     }
 }
 
+/**
+ * Shifts the value in r0 by a constant, as the SH-2 needs a loop for any other
+ * count. Returns false if this is not such a shift.
+ */
+static bool gen_constant_shift(CodeGenerator *cg, TokenType op, CType left, ASTNode *right, CType *result) {
+    long count;
+    DataType type;
+    if (!IS_SH2(cg) || (op != TOKEN_LEFT_SHIFT && op != TOKEN_RIGHT_SHIFT) || is_pointer(left) || is_floating(left) ||
+        !const_value(cg, codegen_char_is_unsigned(cg->target), right, &count, &type) || count < 0 || count > 31) return false;
+    *result = make_type(promote(left.base), 0);
+    sh2_shift(cg, op, (int)count, is_unsigned(cg, *result));
+    return true;
+}
+
 static CType gen_assignment(CodeGenerator *cg, ASTNode *node) {
     ASTNode *target = node->data.assignment.target;
     ASTNode *value = node->data.assignment.value;
@@ -1232,24 +1345,34 @@ static CType gen_assignment(CodeGenerator *cg, ASTNode *node) {
 
     // Compound assignment, ++ and --: the address is evaluated only once.
     emit_load(cg, type);
+    CType result;
+    if (gen_constant_shift(cg, op, type, value, &result)) {
+        emit_convert(cg, result, type);
+        pop_second(cg);
+        emit_store(cg, type);
+        return type;
+    }
+    if (IS_SH2(cg) && node->data.assignment.is_postfix) push(cg);       // the old value
     push(cg);
     CType right = gen_value(cg, value);
     pop_second(cg);
-    if (node->data.assignment.is_postfix) {
+    if (node->data.assignment.is_postfix && !IS_SH2(cg)) {
         // Keep the old value in the slot above the address.
         if (IS_ARM(cg)) codegen_emit(cg, "    str x1, [sp, #8]");
         else codegen_emit(cg, "    movq %%rcx, 8(%%rsp)");
     }
-    CType result = gen_operator(cg, node, op, type, right);
+    result = gen_operator(cg, node, op, type, right);
     if (is_pointer(type) != is_pointer(result)) fail(node, "Invalid compound assignment");
     emit_convert(cg, result, type);
     if (node->data.assignment.is_postfix) {
-        EMIT(cg, "ldr x2, [sp, #8]", "movq 8(%rsp), %rdx");
+        if (IS_SH2(cg)) codegen_emit(cg, "    mov.l @r15+,r2");
+        else EMIT(cg, "ldr x2, [sp, #8]", "movq 8(%rsp), %rdx");
     }
     pop_second(cg);
     emit_store(cg, type);
     if (node->data.assignment.is_postfix) {
-        EMIT(cg, "mov x0, x2", "movq %rdx, %rax");
+        if (IS_SH2(cg)) codegen_emit(cg, "    mov r2,r0");
+        else EMIT(cg, "mov x0, x2", "movq %rdx, %rax");
     }
     return type;
 }
@@ -1477,9 +1600,9 @@ static int place_arguments(CodeGenerator *cg, ASTNode *node, CType *types, int c
 
 /** Leaves the address of a va_list's contents in x0 / rax. */
 static bool gen_va_list(CodeGenerator *cg, ASTNode *node, ASTNode *list) {
-    bool is_plain = IS_ARM(cg) && IS_MACOS(cg);
+    bool is_plain = IS_SH2(cg) || (IS_ARM(cg) && IS_MACOS(cg));
     CType type;
-    if (IS_ARM(cg)) {
+    if (IS_ARM(cg) || IS_SH2(cg)) {
         type = gen_address(cg, list);
         if (!is_plain && is_pointer(type)) {        // a pointer to one works as well
             emit_load(cg, type);
@@ -1505,6 +1628,11 @@ static void gen_va_start(CodeGenerator *cg, ASTNode *node, ASTNode *list) {
         return;
     }
     if (!gen_va_list(cg, node, list)) return;
+    if (IS_SH2(cg)) {
+        sh2_frame_address(cg, 3, -(SH2_FRAME_LINKS + hs->named_stack));
+        codegen_emit(cg, "    mov.l r3,@r0");
+        return;
+    }
     int stack = 16 + hs->named_stack;       // above the saved frame pointer and return address
     if (!IS_ARM(cg)) {
         codegen_emit(cg, "    movl $%d, (%%rax)", hs->named_registers * 8);
@@ -1535,6 +1663,11 @@ static void gen_va_copy(CodeGenerator *cg, ASTNode *node, ASTNode *to, ASTNode *
     push(cg);
     if (!gen_va_list(cg, node, from)) return;
     pop_second(cg);
+    if (IS_SH2(cg)) {
+        codegen_emit(cg, "    mov.l @r0,r0");
+        codegen_emit(cg, "    mov.l r0,@r1");
+        return;
+    }
     int size = !IS_ARM(cg) ? 24 : IS_MACOS(cg) ? 8 : 32;
     for (int at = 0; at < size; at += 8) {
         codegen_emit(cg, IS_ARM(cg) ? "    ldr x9, [x0, #%d]" : "    movq %d(%%rax), %%rdx", at);
@@ -1546,7 +1679,7 @@ static void gen_va_copy(CodeGenerator *cg, ASTNode *node, ASTNode *to, ASTNode *
 static CType gen_va_arg(CodeGenerator *cg, ASTNode *node) {
     CType type = node_type(node, node->data.cast_expr.target_type);
     if (!is_supported(type) || is_void(type) || (is_record(type) && !type.record->complete) ||
-        type_align(type) > 8) {
+        type_align(type) > pointer_size()) {
         fail(node, "va_arg does not support this type");
         return make_type(TYPE_INT, 0);
     }
@@ -1559,6 +1692,17 @@ static CType gen_va_arg(CodeGenerator *cg, ASTNode *node) {
         return make_type(TYPE_INT, 0);
     }
     if (!gen_va_list(cg, node, node->data.cast_expr.operand)) return type;
+    if (IS_SH2(cg)) {
+        int size = scalar_size(type);
+        codegen_emit(cg, "    mov.l @r0,r1");
+        codegen_emit(cg, "    mov r1,r7");
+        sh2_add(cg, 7, (size + 3) / 4 * 4);
+        codegen_emit(cg, "    mov.l r7,@r0");
+        codegen_emit(cg, "    mov r1,r0");
+        if (size < 4) sh2_add(cg, 0, 4 - size);     // a small struct is at the end of its word
+        if (!is_record(type)) emit_load(cg, type);
+        return type;
+    }
 
     Piece pieces[4];
     int count = split_value(cg, type, pieces), vectors = 0;
@@ -1675,6 +1819,10 @@ static CType gen_atomic(CodeGenerator *cg, ASTNode *node, const char *operation)
         fail(node, "'%s' does not support this type", name);
         return fallback;
     }
+    if (IS_SH2(cg)) {
+        fail(node, "'%s' is not supported when generating sh2 code", name);
+        return fallback;
+    }
     int size = scalar_size(type);
     const char *suffix = size == 1 ? "b" : size == 2 ? "h" : "", *w = size == 8 ? "x" : "w";
     const char *x86 = size == 1 ? "b %al" : size == 2 ? "w %ax" : size == 4 ? "l %eax" : "q %rax";
@@ -1711,6 +1859,28 @@ static CType gen_atomic(CodeGenerator *cg, ASTNode *node, const char *operation)
     return type;
 }
 
+/** __builtin_bswap16, bswap32, ctz or clz on r0, by their place in the table below. */
+static void gen_sh2_bits(CodeGenerator *cg, int which) {
+    if (which < 3) {
+        codegen_emit(cg, "    swap.b r0,r0");
+        if (which) {
+            codegen_emit(cg, "    swap.w r0,r0");
+            codegen_emit(cg, "    swap.b r0,r0");
+        } else {
+            codegen_emit(cg, "    extu.w r0,r0");
+        }
+        return;
+    }
+    // Shift until a 1 comes out; like the other CPUs' it is undefined for 0
+    int loop = new_label(cg);
+    codegen_emit(cg, "    mov r0,r1");
+    sh2_const(cg, 0, -1);
+    emit_label(cg, loop);
+    codegen_emit(cg, which < 6 ? "    shlr r1" : "    shll r1");
+    codegen_emit(cg, "    add #1,r0");
+    codegen_emit(cg, "\001if 0 %d", loop);
+}
+
 /**
  * Generates a call to something that is part of the compiler. Returns false if
  * the name is not one of those.
@@ -1732,7 +1902,7 @@ static bool gen_builtin(CodeGenerator *cg, ASTNode *node, CType *result) {
         return true;
     }
     if (strcmp(name, "__sync_synchronize") == 0) {
-        EMIT(cg, "dmb ish", "mfence");
+        if (!IS_SH2(cg)) EMIT(cg, "dmb ish", "mfence");     // which keeps memory in order by itself
         return true;
     }
     static const char *atomics[] = {"load_n", "store_n", "exchange_n", "fetch_add", "fetch_sub"};
@@ -1761,7 +1931,10 @@ static bool gen_builtin(CodeGenerator *cg, ASTNode *node, CType *result) {
         }
         gen_converted(cg, node, args[0], type);
         bool wide = scalar_size(type) == 8;
-        if (i == 0) EMIT(cg, "rev16 w0, w0", "rolw $8, %ax");
+        if (IS_SH2(cg)) {
+            if (i == 2 || i == 5 || i == 8) fail(node, "'%s' is not supported when generating sh2 code", name);
+            else gen_sh2_bits(cg, i);
+        } else if (i == 0) EMIT(cg, "rev16 w0, w0", "rolw $8, %ax");
         else if (i == 2) EMIT(cg, "rev x0, x0", "bswapq %rax");
         else if (i < 3) EMIT(cg, "rev w0, w0", "bswapl %eax");
         else if (IS_ARM(cg)) {
@@ -1782,6 +1955,92 @@ static bool gen_builtin(CodeGenerator *cg, ASTNode *node, CType *result) {
         return true;
     }
     return false;
+}
+
+/**
+ * Whether GCC for the SH-2 keeps a type in registers, as if it were a number:
+ * 2 if so, 1 if only its alignment prevents that, or 0, which also goes for
+ * whatever contains it.
+ */
+static int sh2_register_kind(CType type) {
+    if (!type.array && !is_record(type)) return 2;
+    long size = object_size(type);
+    int align = type_align(type);
+    if (type.array) {
+        if (!sh2_register_kind(element_type(type))) return 0;
+    } else {
+        for (int i = 0; i < type.record->field_count; i++) {
+            if (!sh2_register_kind(field_type(&type.record->fields[i]))) return 0;
+        }
+    }
+    if (size != 1 && size != 2 && size != 4 && size != 8) return 0;
+    return align < 4 && align < size ? 1 : 2;
+}
+
+/**
+ * Finishes a call for the SH-2, with the arguments and before them the address
+ * to call (if `name` is NULL) in temporaries. The arguments form one row of
+ * 4-byte words; the first four go in r4 to r7 and the others on the stack. Less
+ * than a word is at its end. r2 has the address for a struct that is returned
+ * in memory.
+ */
+static void gen_sh2_call(CodeGenerator *cg, ASTNode *node, const char *name, CType *types, int count, CType result) {
+    int words = 0, copies = 0, result_slot = 0;
+    for (int i = 0; i < count; i++) {
+        int size = (scalar_size(types[i]) + 3) / 4;
+        if (is_record(types[i])) {
+            copies += size;
+            if (type_align(types[i]) > 4) fail(node, "Passing a struct aligned to more than 4 bytes is not supported");
+        }
+        words += size;
+    }
+    if (is_record(result)) result_slot = add_local(cg, "", result, 4)->offset;
+    int stack = words > 4 ? 4 * (words - 4) : 0, area = stack + 4 * copies;
+    if (area > 16384) {
+        fail(node, "The arguments of this call are too large");
+        return;
+    }
+#define TEMP_OFFSET(i) (area + 4 * (count - 1 - (i)))
+    sh2_reserve_stack(cg, area);
+    for (int i = 0, at = stack; i < count; i++) {
+        if (!is_record(types[i])) continue;
+        int size = scalar_size(types[i]);
+        sh2_stack_load(cg, 0, TEMP_OFFSET(i));
+        sh2_stack_address(cg, 1, size < 4 ? at + 4 - size : at);
+        emit_copy(cg, types[i]);
+        at += (size + 3) / 4 * 4;
+    }
+    // The stack first, as that needs r0
+    for (int in_registers = 0; in_registers < 2; in_registers++) {
+        for (int i = 0, word = 0, copy = stack; i < count; i++) {
+            int from = is_record(types[i]) ? copy : TEMP_OFFSET(i), size = (scalar_size(types[i]) + 3) / 4;
+            for (int j = 0; j < size; j++, word++) {
+                if (in_registers != (word < 4)) continue;
+                sh2_stack_load(cg, in_registers ? 4 + word : 0, from + 4 * j);
+                if (!in_registers) sh2_stack_store(cg, 0, 4 * (word - 4));
+            }
+            if (is_record(types[i])) copy += 4 * size;
+        }
+    }
+    bool in_memory = is_record(result) && sh2_register_kind(result) < 2;
+    if (in_memory) sh2_frame_address(cg, 2, result_slot);
+    if (name) sh2_symbol(cg, 3, sym_prefix(cg), name);
+    else sh2_stack_load(cg, 3, area + 4 * count);
+#undef TEMP_OFFSET
+    codegen_emit(cg, "\001call");
+    sh2_reserve_stack(cg, -(area + 4 * (count + !name)));
+
+    if (!is_record(result)) {
+        emit_narrow(cg, result);
+        return;
+    }
+    if (!in_memory) {
+        int size = scalar_size(result);
+        sh2_frame_address(cg, 3, result_slot);
+        codegen_emit(cg, "    mov.%c r0,@r3", size == 1 ? 'b' : size == 2 ? 'w' : 'l');
+        if (size == 8) codegen_emit(cg, "    mov.l r1,@(4,r3)");
+    }
+    emit_local_address(cg, result_slot);
 }
 
 static CType gen_call(CodeGenerator *cg, ASTNode *node) {
@@ -1855,8 +2114,12 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
             }
         }
         if (type == TYPE_POINTER) result = make_type(TYPE_VOID, 1);
-        else if (type == TYPE_LONG_LONG) result = make_type(TYPE_LONG, 0);
+        else if (type == TYPE_LONG_LONG && !IS_SH2(cg)) result = make_type(TYPE_LONG, 0);
         else result = make_type(type, 0);
+        if (IS_SH2(cg) && !is_supported(result)) {
+            fail(node, "The return type of '%s' is not supported when generating sh2 code", name);
+            return make_type(TYPE_INT, 0);
+        }
         // The ones from <math.h> take what they return, and the others no floating-point numbers
         bool reads_text = strcmp(name, "atof") == 0 || strncmp(name, "strto", 5) == 0;
         library_type = is_floating(result) && !reads_text ? result.base : TYPE_LONG;
@@ -1893,6 +2156,11 @@ static CType gen_call(CodeGenerator *cg, ASTNode *node) {
             types[i] = want;
         }
         push(cg);
+    }
+
+    if (IS_SH2(cg)) {
+        gen_sh2_call(cg, node, callee ? NULL : name, types, count, result);
+        return result;
     }
 
     // The result of a call that returns a struct goes in a slot of its own.
@@ -2538,10 +2806,12 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
             return make_type(node->data.number.type, 0);
 
         case AST_FLOAT_LITERAL:
+            if (IS_SH2(cg)) fail(node, "Floating-point numbers are not supported when generating sh2 code yet");
             emit_floating_const(cg, node->data.float_literal.value, TYPE_FLOAT);
             return make_type(TYPE_FLOAT, 0);
 
         case AST_DOUBLE_LITERAL:
+            if (IS_SH2(cg)) fail(node, "Floating-point numbers are not supported when generating sh2 code yet");
             emit_floating_const(cg, node->data.double_literal.value, TYPE_DOUBLE);
             return make_type(TYPE_DOUBLE, 0);
 
@@ -2611,7 +2881,10 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
             TokenType op = node->data.unary_expr.operator;
             if (op == TOKEN_NOT) {
                 gen_condition(cg, node->data.unary_expr.operand);
-                if (IS_ARM(cg)) {
+                if (IS_SH2(cg)) {
+                    codegen_emit(cg, "    tst r0,r0");
+                    codegen_emit(cg, "    movt r0");
+                } else if (IS_ARM(cg)) {
                     codegen_emit(cg, "    cmp x0, #0");
                     codegen_emit(cg, "    cset x0, eq");
                 } else {
@@ -2627,6 +2900,7 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
                 return int_type;
             }
             if (is_floating(type)) {
+                if (IS_SH2(cg)) return type;        // already reported
                 if (op != TOKEN_MINUS) {
                     fail(node, "Operator %s cannot be used with a floating-point number", token_type_to_string(op));
                 } else if (type.base == TYPE_DOUBLE) {
@@ -2636,7 +2910,9 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
                 }
                 return type;
             }
-            if (op == TOKEN_MINUS) EMIT(cg, "neg x0, x0", "negq %rax");
+            if (IS_SH2(cg) && (op == TOKEN_MINUS || op == TOKEN_BITWISE_NOT)) {
+                codegen_emit(cg, op == TOKEN_MINUS ? "    neg r0,r0" : "    not r0,r0");
+            } else if (op == TOKEN_MINUS) EMIT(cg, "neg x0, x0", "negq %rax");
             else if (op == TOKEN_BITWISE_NOT) EMIT(cg, "mvn x0, x0", "notq %rax");
             else fail(node, "Unsupported operator %s", token_type_to_string(op));
             type = make_type(promote(type.base), 0);
@@ -2651,7 +2927,14 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
                 gen_expr(cg, node->data.binary_expr.left);
                 return gen_expr(cg, node->data.binary_expr.right);
             }
-            CType left = gen_value(cg, node->data.binary_expr.left);
+            long known;
+            DataType known_type;
+            if (IS_SH2(cg) && const_value(cg, codegen_char_is_unsigned(cg->target), node, &known, &known_type)) {
+                emit_const(cg, known);
+                return make_type(known_type, 0);
+            }
+            CType left = gen_value(cg, node->data.binary_expr.left), shifted;
+            if (gen_constant_shift(cg, op, left, node->data.binary_expr.right, &shifted)) return shifted;
             push(cg);
             CType right = gen_value(cg, node->data.binary_expr.right);
             pop_second(cg);
@@ -2699,7 +2982,7 @@ static CType gen_expr(CodeGenerator *cg, ASTNode *node) {
 
         default:
             fail(node, "%s is not supported when generating %s code",
-                 ast_node_type_to_string(node->type), IS_ARM(cg) ? "arm64" : "x86-64");
+                 ast_node_type_to_string(node->type), cpu_name(cg));
             return int_type;
     }
 }
@@ -2810,6 +3093,7 @@ static void gen_local(CodeGenerator *cg, ASTNode *node) {
     }
     Variable *var = add_local(cg, node->data.var_decl.name, type, node->align);
     var->register_name = node->register_name;
+    if (IS_SH2(cg) && node->align > 4) fail(node, "'%s' cannot be aligned to more than 4 bytes here", node->data.var_decl.name);
     if (node->section) fail(node, "A section is only possible for a global or static variable");
     int offset = var->offset;
     if (!init) return;
@@ -2953,7 +3237,26 @@ static void gen_switch(CodeGenerator *cg, ASTNode *node) {
     emit_jump(cg, end);
 
     emit_label(cg, choose);
-    for (int i = 0; i < sw.case_count; i++) {
+    for (int i = 0; IS_SH2(cg) && i < sw.case_count; i++) {
+        long low = sw.cases[i].low, high = sw.cases[i].high;
+        if (low == high && low >= -128 && low <= 127) {
+            codegen_emit(cg, "    cmp/eq #%ld,r0", low);
+        } else {
+            sh2_const(cg, 1, low);
+            codegen_emit(cg, low == high ? "    cmp/eq r1,r0" : zero ? "    cmp/hs r1,r0" : "    cmp/ge r1,r0");
+        }
+        if (low != high) {
+            int over = new_label(cg);
+            codegen_emit(cg, "\001if 0 %d", over);
+            sh2_const(cg, 1, high);
+            codegen_emit(cg, zero ? "    cmp/hs r0,r1" : "    cmp/ge r0,r1");
+            codegen_emit(cg, "\001if 1 %d", sw.cases[i].label);
+            emit_label(cg, over);
+        } else {
+            codegen_emit(cg, "\001if 1 %d", sw.cases[i].label);
+        }
+    }
+    for (int i = 0; !IS_SH2(cg) && i < sw.case_count; i++) {
         // Jump over an unconditional jump, which reaches further on arm64
         int over = new_label(cg);
         emit_compare_const(cg, sw.cases[i].low);
@@ -3037,6 +3340,22 @@ static void gen_return_record(CodeGenerator *cg, bool unaligned) {
     HostState *hs = cg->host;
     CType type = hs->return_type;
     type.unaligned = unaligned;
+    if (IS_SH2(cg)) {
+        int size = scalar_size(type);
+        if (sh2_register_kind(type) < 2) {
+            emit_local_address_in(cg, hs->return_slot, 1, "");
+            codegen_emit(cg, "    mov.l @r1,r1");
+            emit_copy(cg, type);
+            return;
+        }
+        if (unaligned) {
+            emit_local_address_in(cg, add_local(cg, "", type, 4)->offset, 1, "");
+            emit_copy(cg, type);
+        }
+        if (size == 8) codegen_emit(cg, "    mov.l @(4,r0),r1");
+        codegen_emit(cg, "    mov.%c @r0,r0", size == 1 ? 'b' : size == 2 ? 'w' : 'l');
+        return;
+    }
     if (is_returned_in_memory(cg, type)) {
         if (IS_ARM(cg)) {
             emit_local_address_in(cg, hs->return_slot, 1, "");
@@ -3086,6 +3405,11 @@ static const char *x86_register_names[16][4] = {
 /** The number of an integer register, or -1. */
 static int find_register(CodeGenerator *cg, const char *name) {
     if (*name == '%') name++;
+    if (IS_SH2(cg)) {
+        int number;
+        char rest;
+        return sscanf(name, "r%d%c", &number, &rest) == 1 && number >= 0 && number <= 15 ? number : -1;
+    }
     if (IS_ARM(cg)) {
         int number;
         char kind, rest;
@@ -3106,11 +3430,13 @@ static int find_register(CodeGenerator *cg, const char *name) {
 
 /** Registers that a function has to leave as it found them. */
 static bool is_preserved(CodeGenerator *cg, int reg) {
+    if (IS_SH2(cg)) return reg >= 8 && reg <= 13;
     return IS_ARM(cg) ? reg >= 19 && reg <= 28 : reg == 3 || reg >= 12;
 }
 
 /** Registers that kcc's own code depends on. */
 static bool is_reserved(CodeGenerator *cg, int reg) {
+    if (IS_SH2(cg)) return reg >= 14;
     return IS_ARM(cg) ? reg == 29 || reg == 31 : reg == 4 || reg == 5;
 }
 
@@ -3120,6 +3446,8 @@ static bool add_clobber(CodeGenerator *cg, const char *name, uint32_t *changed) 
     for (int i = 0; others[i]; i++) {
         if (strcmp(name, others[i]) == 0) return true;
     }
+    if (IS_SH2(cg) && (strcmp(name, "t") == 0 || strcmp(name, "pr") == 0 || strcmp(name, "mach") == 0 ||
+                       strcmp(name, "macl") == 0)) return true;
     int reg = find_register(cg, name), number;
     if (reg >= 0) {
         *changed |= 1u << reg;
@@ -3127,6 +3455,7 @@ static bool add_clobber(CodeGenerator *cg, const char *name, uint32_t *changed) 
     }
     // kcc keeps nothing in the vector registers, but some belong to the caller
     char rest;
+    if (IS_SH2(cg)) return false;
     if (!IS_ARM(cg)) return sscanf(name + (*name == '%'), "xmm%d%c", &number, &rest) == 1 && number >= 0 && number < 16;
     return strchr("vqdsz", *name) && sscanf(name + 1, "%d%c", &number, &rest) == 1 && number >= 0 && number < 32 &&
            (number < 8 || number > 15);
@@ -3144,9 +3473,10 @@ static bool read_constraint(CodeGenerator *cg, ASTNode *node, AsmOperand *operan
     for (; *at; at++) {
         static const struct { char letter; int reg; } letters[] = {{'a', 0}, {'c', 1}, {'d', 2}, {'b', 3}, {'S', 6}, {'D', 7}};
         int fixed = -1;
-        for (int i = 0; i < 6 && !IS_ARM(cg); i++) {
+        for (int i = 0; i < 6 && !IS_ARM(cg) && !IS_SH2(cg); i++) {
             if (letters[i].letter == *at) fixed = letters[i].reg;
         }
+        if (IS_SH2(cg) && *at == 'z') fixed = 0;
         if (*at == '&' || *at == '%') continue;     // operands never share a register here
         if (isdigit((unsigned char)*at)) {
             if (place->is_output || place->same_as >= 0 || *at - '0' >= outputs) return false;
@@ -3154,11 +3484,11 @@ static bool read_constraint(CodeGenerator *cg, ASTNode *node, AsmOperand *operan
         } else if (fixed >= 0) {
             if (place->reg >= 0) return false;
             place->reg = fixed;
-        } else if (*at == 'r' || *at == 'g' || (*at == 'q' && !IS_ARM(cg))) {
+        } else if (*at == 'r' || *at == 'g' || (*at == 'q' && !IS_ARM(cg) && !IS_SH2(cg))) {
             any = true;
         } else if (*at == 'm' || *at == 'o' || (*at == 'Q' && IS_ARM(cg))) {
             memory = true;
-        } else if (!place->is_output && (strchr("inZ", *at) || (*at >= 'I' && *at <= 'O') || (*at == 'e' && !IS_ARM(cg)))) {
+        } else if (!place->is_output && (strchr("inZ", *at) || (*at >= 'I' && *at <= 'O') || (*at == 'e' && !IS_ARM(cg) && !IS_SH2(cg)))) {
             constant = true;
         } else {
             return false;
@@ -3167,9 +3497,11 @@ static bool read_constraint(CodeGenerator *cg, ASTNode *node, AsmOperand *operan
     DataType type;
     bool known = constant && const_value(cg, codegen_char_is_unsigned(cg->target), operand->value,
                                          &place->constant, &type);
-    // These letters all allow 0 to 31; anything else can go in the register
+    // These letters all allow 0 to 31 (on the SH-2, I is -128 to 127); anything else can go in the register
     bool fits = known && (strpbrk(operand->constraint, "in") ||
-                          (strpbrk(operand->constraint, IS_ARM(cg) ? "I" : "IJKNe") &&
+                          (IS_SH2(cg) && strchr(operand->constraint, 'I') &&
+                           place->constant >= -128 && place->constant <= 127) ||
+                          (!IS_SH2(cg) && strpbrk(operand->constraint, IS_ARM(cg) ? "I" : "IJKNe") &&
                            place->constant >= 0 && place->constant < 32));
     if (place->same_as >= 0 || place->reg >= 0 || (any && !fits)) {
         place->kind = ASM_REGISTER;
@@ -3202,6 +3534,12 @@ static bool read_constraint(CodeGenerator *cg, ASTNode *node, AsmOperand *operan
 
 /** Writes an operand the way the assembler wants it. */
 static bool print_operand(CodeGenerator *cg, FILE *out, AsmPlace *place, char modifier) {
+    if (IS_SH2(cg)) {
+        if (modifier) return false;
+        if (place->kind == ASM_CONSTANT) fprintf(out, "#%ld", place->constant);
+        else fprintf(out, "%sr%d", place->kind == ASM_MEMORY ? "@" : "", place->reg);
+        return true;
+    }
     if (place->kind == ASM_CONSTANT) {
         if (modifier && modifier != 'c' && (modifier != 'P' || IS_ARM(cg))) return false;
         fprintf(out, "%s%ld", modifier ? "" : IS_ARM(cg) ? "#" : "$", place->constant);
@@ -3234,7 +3572,7 @@ static char *fill_asm(CodeGenerator *cg, ASTNode *node, AsmPlace *places) {
     if (!code || !out) error_fatal("Out of memory in code generator");
     codegen_decode_string(node->data.asm_stmt.code, code);
     for (const char *at = code; *at; at++) {
-        if (!IS_ARM(cg) && strchr("{|}", *at)) {
+        if (!IS_ARM(cg) && !IS_SH2(cg) && strchr("{|}", *at)) {
             fail(node, "Choosing between dialects with '{' in asm is not supported");
             break;
         }
@@ -3276,9 +3614,9 @@ static char *fill_asm(CodeGenerator *cg, ASTNode *node, AsmPlace *places) {
 
 /** Writes the text of an asm that uses the registers in `reads`. */
 static void emit_asm(CodeGenerator *cg, const char *text, uint32_t reads) {
-    if (IS_ARM(cg)) codegen_emit(cg, "\001asm %u", reads);
+    if (IS_ARM(cg) || IS_SH2(cg)) codegen_emit(cg, "\001asm %u", reads);
     codegen_emit(cg, "    %s", text);
-    if (IS_ARM(cg)) codegen_emit(cg, "\001end");
+    if (IS_ARM(cg) || IS_SH2(cg)) codegen_emit(cg, "\001end");
 }
 
 static void gen_asm(CodeGenerator *cg, ASTNode *node) {
@@ -3317,7 +3655,8 @@ static void gen_asm(CodeGenerator *cg, ASTNode *node) {
     }
     static const int arm_order[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, -1};
     static const int x86_order[] = {0, 1, 2, 6, 7, 8, 9, 10, 11, 3, 12, 13, 14, 15, -1};
-    const int *next = IS_ARM(cg) ? arm_order : x86_order;
+    static const int sh2_order[] = {1, 2, 3, 4, 5, 6, 7, 0, 8, 9, 10, 11, 12, 13, -1};      // some need r0
+    const int *next = IS_ARM(cg) ? arm_order : IS_SH2(cg) ? sh2_order : x86_order;
     uint32_t taken = changed | reads | writes;
     for (int i = 0; i < count; i++) {
         AsmPlace *place = &places[i];
@@ -3365,14 +3704,16 @@ static void gen_asm(CodeGenerator *cg, ASTNode *node) {
         push(cg);
         place->value = temporaries++;
     }
-#define TEMP_OFFSET(i) (16 * (temporaries - 1 - (i)))
+    const int slot = IS_SH2(cg) ? 4 : 16;
+#define TEMP_OFFSET(i) (slot * (temporaries - 1 - (i)))
     int saved[32] = {0};
     uint32_t loaded = 0;
     for (int reg = 0; reg < 32; reg++) {
         if (!(taken & (1u << reg)) || !is_preserved(cg, reg)) continue;
         saved[reg] = add_local(cg, "", make_type(TYPE_LONG, 0), 8)->offset;
         emit_local_address_in(cg, saved[reg], 9, "%rax");
-        if (IS_ARM(cg)) codegen_emit(cg, "    str x%d, [x9]", reg);
+        if (IS_SH2(cg)) codegen_emit(cg, "    mov.l r%d,@r3", reg);
+        else if (IS_ARM(cg)) codegen_emit(cg, "    str x%d, [x9]", reg);
         else codegen_emit(cg, "    movq %%%s, (%%rax)", x86_register_names[reg][3]);
     }
     for (int i = 0; i < count; i++) {
@@ -3381,7 +3722,8 @@ static void gen_asm(CodeGenerator *cg, ASTNode *node) {
         if (!loads) continue;
         int offset = TEMP_OFFSET(place->kind == ASM_MEMORY ? place->address : place->value);
         loaded |= 1u << place->reg;
-        if (IS_ARM(cg)) codegen_emit(cg, "    ldr x%d, [sp, #%d]", place->reg, offset);
+        if (IS_SH2(cg)) sh2_stack_load(cg, place->reg, offset);
+        else if (IS_ARM(cg)) codegen_emit(cg, "    ldr x%d, [sp, #%d]", place->reg, offset);
         else codegen_emit(cg, "    movq %d(%%rsp), %%%s", offset, x86_register_names[place->reg][3]);
     }
 
@@ -3392,24 +3734,33 @@ static void gen_asm(CodeGenerator *cg, ASTNode *node) {
     for (int i = 0; i < outputs; i++) {
         if (places[i].kind != ASM_REGISTER) continue;
         int offset = TEMP_OFFSET(places[i].value);
-        if (IS_ARM(cg)) codegen_emit(cg, "    str x%d, [sp, #%d]", places[i].reg, offset);
+        if (IS_SH2(cg)) {
+            if (offset > 60) fail(node, "Too many operands in asm");
+            codegen_emit(cg, "    mov.l r%d,@(%d,r15)", places[i].reg, offset);
+        } else if (IS_ARM(cg)) codegen_emit(cg, "    str x%d, [sp, #%d]", places[i].reg, offset);
         else codegen_emit(cg, "    movq %%%s, %d(%%rsp)", x86_register_names[places[i].reg][3], offset);
     }
     for (int reg = 0; reg < 32; reg++) {
         if (!saved[reg]) continue;
         emit_local_address_in(cg, saved[reg], 9, "%rax");
-        if (IS_ARM(cg)) codegen_emit(cg, "    ldr x%d, [x9]", reg);
+        if (IS_SH2(cg)) codegen_emit(cg, "    mov.l @r3,r%d", reg);
+        else if (IS_ARM(cg)) codegen_emit(cg, "    ldr x%d, [x9]", reg);
         else codegen_emit(cg, "    movq (%%rax), %%%s", x86_register_names[reg][3]);
     }
     for (int i = 0; i < outputs; i++) {
         if (places[i].kind != ASM_REGISTER) continue;
         int value = TEMP_OFFSET(places[i].value), address = TEMP_OFFSET(places[i].address);
-        codegen_emit(cg, IS_ARM(cg) ? "    ldr x0, [sp, #%d]" : "    movq %d(%%rsp), %%rax", value);
-        codegen_emit(cg, IS_ARM(cg) ? "    ldr x1, [sp, #%d]" : "    movq %d(%%rsp), %%rcx", address);
+        if (IS_SH2(cg)) {
+            sh2_stack_load(cg, 0, value);
+            sh2_stack_load(cg, 1, address);
+        } else {
+            codegen_emit(cg, IS_ARM(cg) ? "    ldr x0, [sp, #%d]" : "    movq %d(%%rsp), %%rax", value);
+            codegen_emit(cg, IS_ARM(cg) ? "    ldr x1, [sp, #%d]" : "    movq %d(%%rsp), %%rcx", address);
+        }
         emit_store(cg, places[i].type);
     }
 #undef TEMP_OFFSET
-    emit_reserve_stack(cg, -16 * temporaries);
+    emit_reserve_stack(cg, -slot * temporaries);
 }
 
 static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
@@ -3581,7 +3932,7 @@ static void gen_stmt(CodeGenerator *cg, ASTNode *node) {
 
         default:
             fail(node, "%s is not supported when generating %s code",
-                 ast_node_type_to_string(node->type), IS_ARM(cg) ? "arm64" : "x86-64");
+                 ast_node_type_to_string(node->type), cpu_name(cg));
             break;
     }
 }
@@ -3609,6 +3960,60 @@ static void save_argument_registers(CodeGenerator *cg) {
     codegen_emit(cg, "    je %s%d", label_prefix(cg), none);
     for (int i = 0; i < 8; i++) codegen_emit(cg, "    movaps %%xmm%d, -%d(%%rbp)", i, hs->saved_registers - 48 - i * 16);
     emit_label(cg, none);
+}
+
+/**
+ * Makes the parameters of an SH-2 function known. The function starts by
+ * putting the ones in registers right below those on the stack, so that all
+ * of them are in one row, as va_arg needs.
+ */
+static void declare_sh2_parameters(CodeGenerator *cg, ASTNode *node, CType *types) {
+    HostState *hs = cg->host;
+    int at = 0;
+    for (int i = 0; i < node->data.function_decl.parameter_count; i++) {
+        const char *param = node->data.function_decl.parameters[i]->data.parameter.name;
+        int size = scalar_size(types[i]);
+        if (is_record(types[i]) && type_align(types[i]) > 4) {
+            fail(node, "Passing a struct aligned to more than 4 bytes is not supported");
+        }
+        hs->locals = grow(hs->locals, hs->local_count, &hs->local_cap, sizeof(Variable));
+        Variable *var = &hs->locals[hs->local_count++];
+        *var = (Variable){0};
+        var->name = strdup(param ? param : "");
+        var->type = types[i];
+        var->offset = -(SH2_FRAME_LINKS + at + (size < 4 ? 4 - size : 0));
+        at += (size + 3) / 4 * 4;
+    }
+    hs->named_stack = at;
+}
+
+/** Writes an SH-2 function around its body. */
+static void finish_sh2_function(CodeGenerator *cg, const char *body, size_t body_size) {
+    HostState *hs = cg->host;
+    int words = hs->is_variadic || hs->named_stack > 16 ? 4 : hs->named_stack / 4;
+    char *code = NULL;
+    size_t size = 0;
+    FILE *output = cg->output_file;
+    cg->output_file = open_memstream(&code, &size);
+    if (!cg->output_file) error_fatal("Out of memory in code generator");
+    for (int i = words - 1; i >= 0; i--) codegen_emit(cg, "    mov.l r%d,@-r15", 4 + i);
+    codegen_emit(cg, "    mov.l r14,@-r15");
+    codegen_emit(cg, "    sts.l pr,@-r15");
+    codegen_emit(cg, "    mov r15,r14");
+    sh2_reserve_stack(cg, (hs->max_stack_size + 3) & ~3);
+    fwrite(body, 1, body_size, cg->output_file);
+    codegen_emit(cg, "    mov r14,r15");
+    codegen_emit(cg, "    lds.l @r15+,pr");
+    if (words) {
+        codegen_emit(cg, "    mov.l @r15+,r14");
+        codegen_emit(cg, "\001return add #%d,r15", 4 * words);
+    } else {
+        codegen_emit(cg, "\001return mov.l @r15+,r14");
+    }
+    fclose(cg->output_file);
+    cg->output_file = output;
+    if (!error_has_errors()) sh2_lay_out(output, code, size, &cg->label_counter);
+    free(code);
 }
 
 static void gen_function(CodeGenerator *cg, ASTNode *node) {
@@ -3662,9 +4067,18 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
     }
 
     const CType address = make_type(TYPE_VOID, 1);
-    bool in_memory = is_returned_in_memory(cg, hs->return_type);
     hs->is_variadic = node->is_variadic;
-    if (hs->is_variadic) save_argument_registers(cg);
+    if (IS_SH2(cg)) {
+        declare_sh2_parameters(cg, node, types);
+        if (is_record(hs->return_type) && sh2_register_kind(hs->return_type) < 2) {
+            hs->return_slot = add_local(cg, "", address, 4)->offset;
+            sh2_frame_address(cg, 0, hs->return_slot);
+            codegen_emit(cg, "    mov.l r2,@r0");
+        }
+        params = 0;         // there is nothing left to do for them
+    }
+    bool in_memory = !IS_SH2(cg) && is_returned_in_memory(cg, hs->return_type);
+    if (hs->is_variadic && !IS_SH2(cg)) save_argument_registers(cg);
     if (in_memory) {
         hs->return_slot = add_local(cg, "", address, 8)->offset;
         emit_local_address_in(cg, hs->return_slot, 9, "%rax");
@@ -3673,7 +4087,8 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
     ArgPlace places[MAX_CALL_ARGS];
     int offsets[MAX_CALL_ARGS], slots[MAX_CALL_ARGS];
     ArgRegisters used = {in_memory && !IS_ARM(cg), 0};
-    hs->named_stack = place_arguments(cg, node, types, params, params, &used, places);
+    int named_stack = place_arguments(cg, node, types, params, params, &used, places);
+    if (!IS_SH2(cg)) hs->named_stack = named_stack;
     hs->named_registers = used.integers;
     hs->named_vectors = used.vectors;
 
@@ -3734,9 +4149,15 @@ static void gen_function(CodeGenerator *cg, ASTNode *node) {
     if (section) emit_section(cg, node, section, true);
     if (!node->is_static && (IS_MACOS(cg) || !node->is_weak)) codegen_emit(cg, ".globl %s%s", sym_prefix(cg), name);
     if (node->is_weak) codegen_emit(cg, "%s %s%s", IS_MACOS(cg) ? ".weak_definition" : ".weak", sym_prefix(cg), name);
-    codegen_emit(cg, ".p2align %d", IS_ARM(cg) ? 2 : 4);
-    if (!IS_MACOS(cg)) codegen_emit(cg, ".type %s, %%function", name);
+    codegen_emit(cg, ".p2align %d", IS_ARM(cg) || IS_SH2(cg) ? 2 : 4);
+    if (!IS_MACOS(cg)) codegen_emit(cg, ".type %s%s, %%function", sym_prefix(cg), name);
     codegen_emit(cg, "%s%s:", sym_prefix(cg), name);
+    if (IS_SH2(cg)) {
+        finish_sh2_function(cg, body, body_size);
+        free(body);
+        if (section) codegen_emit(cg, ".text");
+        return;
+    }
     if (IS_ARM(cg)) {
         codegen_emit(cg, "    stp x29, x30, [sp, #-16]!");
         codegen_emit(cg, "    mov x29, sp");
@@ -3853,7 +4274,9 @@ static bool const_address(CodeGenerator *cg, ASTNode *node, const char **symbol,
     return true;
 }
 
-static void emit_global_value(CodeGenerator *cg, ASTNode *node, CType type, ASTNode *init) {
+/** Writes one value of an initializer. The SH-2's assembler wants to know if it is not aligned. */
+static void emit_global_value(CodeGenerator *cg, ASTNode *node, CType type, ASTNode *init, bool unaligned) {
+    const char *address_directive = !IS_SH2(cg) ? ".quad" : unaligned ? ".ualong" : ".long";
     HostState *hs = cg->host;
     bool char_unsigned = codegen_char_is_unsigned(cg->target);
     long value;
@@ -3868,12 +4291,14 @@ static void emit_global_value(CodeGenerator *cg, ASTNode *node, CType type, ASTN
     if (init->type == AST_STRING_LITERAL && type.ptr == 1 && data_type_size(type.base) == 1) {
         hs->strings = grow(hs->strings, hs->string_count, &hs->string_cap, sizeof(char *));
         hs->strings[hs->string_count] = strdup(init->data.string.value);
-        codegen_emit(cg, "    .quad %sstr%d", label_prefix(cg), hs->string_count++);
+        codegen_emit(cg, "    %s %sstr%d", address_directive, label_prefix(cg), hs->string_count++);
     } else if (is_supported(type) && !is_record(type) &&
                const_number(cg, char_unsigned, number, &constant) &&
                (type.ptr ? !is_floating_base(constant.type) && (constant.value == 0 || number != init) :
                            convert_constant(char_unsigned, &constant, type.base))) {
-        static const char *directives[] = {".byte", ".short", ".long", ".quad"};
+        static const char *aligned_directives[] = {".byte", ".short", ".long", ".quad"};
+        static const char *unaligned_directives[] = {".byte", ".uaword", ".ualong"};
+        const char **directives = IS_SH2(cg) && unaligned ? unaligned_directives : aligned_directives;
         value = constant.value;
         if (is_floating(type)) {
             uint32_t half;
@@ -3884,7 +4309,7 @@ static void emit_global_value(CodeGenerator *cg, ASTNode *node, CType type, ASTN
         }
         codegen_emit(cg, "    %s %ld", directives[size_shift(scalar_size(type))], value);
     } else if (type.ptr && const_address(cg, init, &symbol, &value, &pointer)) {
-        codegen_emit(cg, "    .quad %s%s + %ld", sym_prefix(cg), symbol, value);
+        codegen_emit(cg, "    %s %s%s + %ld", address_directive, sym_prefix(cg), symbol, value);
     } else {
         fail(node, "The initializer of global '%s' is not a constant kcc can evaluate",
              node->data.var_decl.name);
@@ -3917,7 +4342,7 @@ static void gen_global(CodeGenerator *cg, ASTNode *node, Variable *var) {
     ASTNode *init = node->data.var_decl.initializer;
     const char *name = var->name;
     int align = var->align > type_align(type) ? var->align : type_align(type);
-    if (align < 8) align = 8;
+    if (align < pointer_size()) align = pointer_size();
     bool in_bss = !init && !IS_MACOS(cg) && !var->section;      // takes no space in the file
 
     codegen_emit(cg, "");
@@ -3950,7 +4375,7 @@ static void gen_global(CodeGenerator *cg, ASTNode *node, Variable *var) {
             free(bytes);
             at += length;
         } else {
-            emit_global_value(cg, node, item->type, item->value);
+            emit_global_value(cg, node, item->type, item->value, item->offset % type_align(item->type) != 0);
             at += scalar_size(item->type);
         }
     }
@@ -4103,12 +4528,12 @@ bool codegen_generate(CodeGenerator *cg, ASTNode *ast) {
                    decl->type != AST_ENUM && decl->type != AST_TYPEDEF) {
             // Type definitions generate no code; anything else needs support.
             fail(decl, "%s is not supported when generating %s code",
-                 ast_node_type_to_string(decl->type), IS_ARM(cg) ? "arm64" : "x86-64");
+                 ast_node_type_to_string(decl->type), cpu_name(cg));
         }
     }
 
-    codegen_emit(cg, "%s Generated by KCC v%s for %s-%s", IS_ARM(cg) ? "//" : "#", KCC_VERSION,
-                 IS_ARM(cg) ? "arm64" : "x86_64", IS_MACOS(cg) ? "macos" :
+    codegen_emit(cg, "%s Generated by KCC v%s for %s-%s", IS_ARM(cg) ? "//" : IS_SH2(cg) ? "!" : "#", KCC_VERSION,
+                 cpu_name(cg), IS_MACOS(cg) ? "macos" :
                  cg->target.platform == KCC_PLATFORM_LINUX ? "linux" : "bare-metal");
     if (IS_MACOS(cg)) codegen_emit(cg, ".build_version macos, 11, 0");
     codegen_emit(cg, ".text");
@@ -4168,7 +4593,7 @@ bool codegen_generate(CodeGenerator *cg, ASTNode *ast) {
         emit_bytes(cg, bytes, length + 1);
         free(bytes);
     }
-    if (!IS_MACOS(cg)) codegen_emit(cg, ".section .note.GNU-stack,\"\",%%progbits");
+    if (!IS_MACOS(cg) && !IS_SH2(cg)) codegen_emit(cg, ".section .note.GNU-stack,\"\",%%progbits");
 
     free_state(hs);
     cg->host = NULL;

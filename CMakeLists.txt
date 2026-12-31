@@ -245,6 +245,7 @@ set(SHARED_SOURCES
         src/codegen.c
         src/host_codegen.c
         src/arm_tidy.c
+        src/sh2_target.c
         src/error.c
         src/symbol_table.c
         src/preprocessor.c
@@ -847,6 +848,8 @@ if(TEST_SOURCES_EXIST)
     if(UNIX AND NOT KCC_TARGET_SATURN AND NOT KCC_TARGET_DREAMCAST)
         add_test(NAME KCC_Programs
                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_programs.sh $<TARGET_FILE:kcc>)
+        add_test(NAME KCC_SH2
+                COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sh2.sh $<TARGET_FILE:kcc>)
 
         # The same for a program that uses OpenZinc
         find_package(Python3 COMPONENTS Interpreter)

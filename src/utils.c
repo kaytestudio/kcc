@@ -105,6 +105,12 @@ DataType token_to_data_type(TokenType type) {
     }
 }
 
+static int word_size = 8;
+
+void data_model_set(KccTarget target) { word_size = target.arch == KCC_ARCH_SH2 ? 4 : 8; }
+
+int pointer_size(void) { return word_size; }
+
 // Size in bytes of a number type, or 0 for any other type
 int data_type_size(DataType type) {
     switch (type) {
@@ -121,6 +127,7 @@ int data_type_size(DataType type) {
             return 4;
         case TYPE_LONG:
         case TYPE_UNSIGNED_LONG:
+            return word_size;
         case TYPE_DOUBLE:
             return 8;
         default:

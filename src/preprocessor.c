@@ -87,6 +87,14 @@ void preprocessor_set_target(Preprocessor *pp, KccTarget target) {
     if (target.arch == KCC_ARCH_ARM64) {
         preprocessor_define_macro(pp, "__aarch64__", "1");
         if (target.platform == KCC_PLATFORM_MACOS) preprocessor_define_macro(pp, "__arm64__", "1");
+    } else if (target.arch == KCC_ARCH_SH2) {
+        preprocessor_define_macro(pp, "__sh__", "1");
+        preprocessor_define_macro(pp, "__sh2__", "1");
+        preprocessor_define_macro(pp, "__SH2__", "1");
+        preprocessor_define_macro(pp, "__BIG_ENDIAN__", "1");
+        preprocessor_define_macro(pp, "__ORDER_LITTLE_ENDIAN__", "1234");
+        preprocessor_define_macro(pp, "__ORDER_BIG_ENDIAN__", "4321");
+        preprocessor_define_macro(pp, "__BYTE_ORDER__", "4321");
     } else {
         preprocessor_define_macro(pp, "__x86_64__", "1");
         preprocessor_define_macro(pp, "__amd64__", "1");
@@ -97,7 +105,7 @@ void preprocessor_set_target(Preprocessor *pp, KccTarget target) {
     } else if (target.platform == KCC_PLATFORM_LINUX) {
         preprocessor_define_macro(pp, "__linux__", "1");
     }
-    preprocessor_define_macro(pp, "__LP64__", "1");
+    if (target.arch != KCC_ARCH_SH2) preprocessor_define_macro(pp, "__LP64__", "1");
     if (codegen_char_is_unsigned(target)) preprocessor_define_macro(pp, "__CHAR_UNSIGNED__", "1");
     for (int i = first; i < pp->macro_count; i++) pp->macros[i].is_predefined = true;
 }

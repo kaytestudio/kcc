@@ -933,7 +933,8 @@ typedef struct Parser {
 /** CPU that kcc generates code for */
 typedef enum {
     KCC_ARCH_ARM64,
-    KCC_ARCH_X86_64
+    KCC_ARCH_X86_64,
+    KCC_ARCH_SH2        // the Sega Saturn's CPU: 32-bit and big-endian
 } KccArch;
 
 /** Operating system that kcc generates code for */
@@ -966,6 +967,10 @@ typedef struct CodeGenerator {
 const char* token_type_to_string(TokenType type);
 const char* data_type_to_string(DataType type);
 int data_type_size(DataType type);
+
+/** Sizes depend on the CPU that code is generated for: 8 bytes for long and pointers, or 4. */
+void data_model_set(KccTarget target);
+int pointer_size(void);
 const char* ast_node_type_to_string(ASTNodeType type);
 const char* objc_method_type_to_string(ObjCMethodType type);
 DataType token_to_data_type(TokenType type);
